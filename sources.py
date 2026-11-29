@@ -90,7 +90,7 @@ def mail(cfg, state):
                 m = re.search(r"(\d{7,})", href)
                 sid = m.group(1) if m else hashlib.sha1(href.encode()).hexdigest()[:12]
                 out.append(_item("mail:" + sender.split(".")[0], sid, title, href, title))
-            M.store(num, "+FLAGS", "\\Seen")
+            M.store(num, "+FLAGS", r"\Seen")
     M.logout()
     return out
 
