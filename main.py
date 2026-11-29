@@ -1,0 +1,131 @@
+import json, os, re, time, html, hashlib
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+import yaml, requests
+import sources
+
+STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
+PHONE = re.compile(r"(?:\+7|8)[\s\-(]*\d{3}[\s\-)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
+norm = lambda s: re.sub(r"\s+", " ", (s or "").lower().replace("ё", "е"))
+key = lambda i: f'{i["source"]}:{i["id"]}'
+
+def phones(i):
+    out = []
+    for f in PHONE.findall(i["title"] + " " + i["text"]):
+        d = re.sub(r"\D", "", f)
+        if len(d) == 11: out.append("+7" + d[1:])
+    return list(dict.fromkeys(out))
+
+def fp(i):
+    p = phones(i)
+    return "fp:" + p[0] if p else None
+
+def ok(i, f, now):
+    t = norm(i["title"] + " " + i["text"])
+    inc, exc = [norm(k) for k in f.get("include_any", [])], [norm(k) for k in f.get("exclude_any", [])]
+    if inc and not any(k in t for k in inc): return False
+    if any(k in t for k in exc): return False
+    if f.get("exclude_agency") and any(k in t for k in ("агентств", "кадров", "подбор персонал")): return False
+    if i["ts"] and now - i["ts"] > f.get("max_age_days", 14) * 86400: return False
+    return True
+
+def score(i, b):
+    t = norm(i["title"] + " " + i["text"]); s = 0
+    if any(norm(k) in t for k in b.get("districts", [])): s += 2
+    s += sum(1 for k in b.get("plus", []) if norm(k) in t)
+    s -= sum(3 for k in b.get("minus", []) if norm(k) in t)
+    if re.search(r"\d{3,}", t): s += 1
+    return s
+
+def card(i):
+    badge = "🔥 " if i.get("_score", 0) >= 3 else ""
+    L = [f'{badge}🍼 <b>{html.escape(i["title"][:180])}</b>']
+    if i["salary"]: L.append("💰 " + html.escape(i["salary"]))
+    ph = phones(i)
+    if ph: L.append("📞 " + "  ".join(ph))
+    meta = " · ".join(x for x in (i["company"], i["place"]) if x)
+    if meta: L.append("🏠 " + html.escape(meta))
+    when = datetime.fromtimestamp(i["ts"], TZ).strftime("%d.%m %H:%M") if i["ts"] else ""
+    L.append(f'🕒 {when} · {html.escape(i["source"])}')
+    if i["text"] and norm(i["text"]) != norm(i["title"]):
+        L.append("<blockquote>" + html.escape(i["text"][:300]) + "</blockquote>")
+    return "\n".join(L)
+
+def tg(text, url=None):
+    tok = os.environ["TG_BOT_TOKEN"]
+    chats = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
+    sent = False
+    for chat in chats:
+        data = {"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
+                "disable_web_page_preview": "true"}
+        if url:
+            data["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "🔗 Открыть", "url": url}]]})
+        for _ in range(3):
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", data=data, timeout=30)
+            if r.status_code == 429:
+                time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1); continue
+            if r.ok: sent = True
+            else: print("[tg]", r.status_code, r.text[:200])
+            break
+        time.sleep(0.4)
+    return sent
+
+def main():
+    cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
+    state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    seen = state.setdefault("seen", {})
+    first, now, errors = not seen, int(time.time()), []
+    only = os.environ.get("ONLY_SOURCE")
+    items = []
+    for n in ([only] if only else ["hh", "mail", "web", "vk", "tg", "inbox"]):
+        try:
+            got = getattr(sources, n)(cfg, state); print(f"[{n}] {len(got)}"); items += got
+        except Exception as e:
+            errors.append(f"{n}: {type(e).__name__}: {e}"); print(f"[{n}] ERROR {e}")
+
+    uniq = {}
+    for i in items: uniq.setdefault(key(i), i)
+    fresh = []
+    for k, i in uniq.items():
+        f = fp(i)
+        if k in seen or (f and f in seen): continue
+        if not ok(i, cfg["filters"], now): seen[k] = now; continue
+        i["_score"] = score(i, cfg.get("boost", {}))
+        fresh.append(i)
+    fresh.sort(key=lambda x: (-x["_score"], -x["ts"]))
+    if first: fresh = fresh[:3]        # первый запуск — без спама старыми
+
+    q = cfg["notify"].get("quiet_hours"); h = datetime.now(TZ).hour
+    quiet = bool(q) and (h >= q[0] or h < q[1])
+    limit = cfg["notify"].get("max_per_run", 20)
+
+    if quiet:
+        print(f"тихие часы: отложено {len(fresh)}")
+    else:
+        for i in fresh[:limit]:
+            tg(card(i), i["url"]); time.sleep(1.0)
+        if len(fresh) > limit:
+            rest = fresh[limit:limit + 15]
+            tg(f"📦 Ещё {len(fresh) - limit}:\n" + "\n".join(
+                f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in rest))
+        for i in fresh:
+            seen[key(i)] = now
+            if fp(i): seen[fp(i)] = now
+
+    pending = {key(i) for i in fresh} if quiet else set()
+    for k in uniq:
+        if k not in pending: seen.setdefault(k, now)
+
+    state["seen"] = {k: v for k, v in seen.items() if v > now - 45 * 86400}
+    if len(state["seen"]) > 20000:
+        state["seen"] = dict(sorted(state["seen"].items(), key=lambda kv: -kv[1])[:20000])
+    sig = hashlib.sha1("|".join(errors).encode()).hexdigest() if errors else ""
+    if errors and state.get("err_sig") != sig:
+        tg("⚠️ Проблемы с источниками:\n" + html.escape("\n".join(errors))[:800])
+    state["err_sig"] = sig
+    state["updated"] = datetime.now(TZ).isoformat(timespec="seconds")
+    STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    print(f"итого: {len(items)} собрано, {len(fresh)} новых")
+
+if __name__ == "__main__":
+    main()
