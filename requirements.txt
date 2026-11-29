@@ -1,0 +1,5 @@
+requests>=2.32
+beautifulsoup4>=4.12
+PyYAML>=6.0
+telethon>=1.36,<2
+# cryptg        # раскомментируй для ускорения Telethon, если встанет без ошибок
