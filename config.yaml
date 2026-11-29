@@ -21,7 +21,7 @@ notify:
 
 sources:
   hh:
-    enabled: true
+    enabled: false
     area: Краснодар
     days: 3
     queries: ["няня", "бебиситтер", "гувернантка", "помощница по дому"]
