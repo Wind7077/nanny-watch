@@ -5,14 +5,19 @@ import yaml, requests
 import sources
 
 STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
-PHONE = re.compile(r"(?:\+7|8)[\s\-(]*\d{3}[\s\-)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
-norm = lambda s: re.sub(r"\s+", " ", (s or "").lower().replace("ё", "е"))
-key = lambda i: f'{i["source"]}:{i["id"]}'
+PHONE = re.compile("(?:[+]7|8)[ ()-]*[0-9]{3}[ ()-]*[0-9]{3}[ -]*[0-9]{2}[ -]*[0-9]{2}")
+SOURCES = ["pomogatel", "tg", "vk", "mail", "web", "inbox", "hh"]
+
+def norm(s):
+    return " ".join((s or "").lower().replace("ё", "е").split())
+
+def key(i):
+    return f'{i["source"]}:{i["id"]}'
 
 def phones(i):
     out = []
     for f in PHONE.findall(i["title"] + " " + i["text"]):
-        d = re.sub(r"\D", "", f)
+        d = "".join(ch for ch in f if ch.isdigit())
         if len(d) == 11: out.append("+7" + d[1:])
     return list(dict.fromkeys(out))
 
@@ -21,20 +26,23 @@ def fp(i):
     return "fp:" + p[0] if p else None
 
 def ok(i, f, now):
-    t = norm(i["title"] + " " + i["text"])
-    inc, exc = [norm(k) for k in f.get("include_any", [])], [norm(k) for k in f.get("exclude_any", [])]
+    t = norm(i["title"] + " " + i["text"] + " " + i["company"])
+    inc = [norm(k) for k in f.get("include_any", [])]
+    exc = [norm(k) for k in f.get("exclude_any", [])]
     if inc and not any(k in t for k in inc): return False
     if any(k in t for k in exc): return False
-    if f.get("exclude_agency") and any(k in t for k in ("агентств", "кадров", "подбор персонал")): return False
+    if f.get("exclude_agency") and any(k in t for k in ("агентств", "кадров", "подбор персонал", "от рекрутера")):
+        return False
     if i["ts"] and now - i["ts"] > f.get("max_age_days", 14) * 86400: return False
     return True
 
 def score(i, b):
-    t = norm(i["title"] + " " + i["text"]); s = 0
+    t = norm(i["title"] + " " + i["text"] + " " + i["place"] + " " + i["company"])
+    s = 0
     if any(norm(k) in t for k in b.get("districts", [])): s += 2
     s += sum(1 for k in b.get("plus", []) if norm(k) in t)
     s -= sum(3 for k in b.get("minus", []) if norm(k) in t)
-    if re.search(r"\d{3,}", t): s += 1
+    if re.search("[0-9]{3,}", t): s += 1
     return s
 
 def card(i):
@@ -46,7 +54,7 @@ def card(i):
     meta = " · ".join(x for x in (i["company"], i["place"]) if x)
     if meta: L.append("🏠 " + html.escape(meta))
     when = datetime.fromtimestamp(i["ts"], TZ).strftime("%d.%m %H:%M") if i["ts"] else ""
-    L.append(f'🕒 {when} · {html.escape(i["source"])}')
+    L.append("🕒 " + (when + " · " if when else "") + html.escape(i["source"]))
     if i["text"] and norm(i["text"]) != norm(i["title"]):
         L.append("<blockquote>" + html.escape(i["text"][:300]) + "</blockquote>")
     return "\n".join(L)
@@ -77,7 +85,7 @@ def main():
     first, now, errors = not seen, int(time.time()), []
     only = os.environ.get("ONLY_SOURCE")
     items = []
-    for n in ([only] if only else ["hh", "mail", "web", "vk", "tg", "inbox"]):
+    for n in ([only] if only else SOURCES):
         try:
             got = getattr(sources, n)(cfg, state); print(f"[{n}] {len(got)}"); items += got
         except Exception as e:
@@ -93,12 +101,11 @@ def main():
         i["_score"] = score(i, cfg.get("boost", {}))
         fresh.append(i)
     fresh.sort(key=lambda x: (-x["_score"], -x["ts"]))
-    if first: fresh = fresh[:3]        # первый запуск — без спама старыми
+    if first: fresh = fresh[:3]
 
     q = cfg["notify"].get("quiet_hours"); h = datetime.now(TZ).hour
     quiet = bool(q) and (h >= q[0] or h < q[1])
-    limit = cfg["notify"].get("max_per_run", 20)
-
+    limit = cfg["notify"].get("max_per_run", 15)
     if quiet:
         print(f"тихие часы: отложено {len(fresh)}")
     else:
