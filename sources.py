@@ -7,7 +7,15 @@ import requests
 from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "nanny-watch/1.0 (personal job alerts)"}
-strip = lambda s: re.sub(r"<[^>]+>", "", s or "").strip()
+BROWSER = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+}
+
+def strip(s):
+    return re.sub("<[^>]+>", "", s or "").strip()
 
 def _ts(x):
     if not x: return 0
@@ -32,7 +40,46 @@ def _salary(s):
     if b: return f"до {f(b)} {cur}"
     return ""
 
-# ── hh.ru ───────────────────────────────────────────────────────────────
+# ── Помогатель.ру ───────────────────────────────────────────────────────
+def pomogatel(cfg, state):
+    c = cfg["sources"].get("pomogatel") or {}
+    if not c.get("enabled"): return []
+    s = requests.Session(); s.headers.update(BROWSER)
+    out = []
+    for url in c.get("urls", []):
+        try:
+            r = s.get(url, timeout=30)
+            if r.status_code != 200:
+                print(f"[pomogatel] {r.status_code} {url}"); continue
+            cards = BeautifulSoup(r.text, "html.parser").select("div.vacancy-card")
+            print(f"[pomogatel] {len(cards)} карточек {url}")
+            for card in cards:
+                a = card.select_one("a.vacancy-card__title")
+                if not a: continue
+                href = urljoin(url, a.get("href", ""))
+                tail = href.rstrip("/").split("vakansija-")[-1]
+                if not tail.isdigit(): continue
+                title = a.get_text(" ", strip=True)
+                loc = card.select_one(".vacancy-card__location")
+                place = loc.get_text(" ", strip=True) if loc else ""
+                pay = []
+                for it in card.select(".vacancy-card__row .item"):
+                    span = it.find("span")
+                    if span and it.get_text(" ", strip=True).startswith("Оплата"):
+                        pay.append(span.get_text(" ", strip=True))
+                low = card.get_text(" ", strip=True).lower()
+                company = "Агентство" if ("от рекрутера" in low or "агентств" in low) else "Частное лицо"
+                for el in card.select("h2, .vacancy-card__location, .vacancy-card__row"):
+                    el.decompose()
+                text = " ".join(card.get_text(" ", strip=True).replace("раскрыть...", " ").split())
+                out.append(_item("pomogatel", tail, title, href, text=text[:600],
+                                 salary=" · ".join(pay), company=company, place=place, ts=0))
+            time.sleep(1.0)
+        except Exception as e:
+            print(f"[pomogatel] {type(e).__name__}: {e}")
+    return out
+
+# ── hh.ru (с GitHub отдаёт 403, выключен в конфиге) ─────────────────────
 def hh(cfg, state):
     c = cfg["sources"].get("hh") or {}
     if not c.get("enabled"): return []
@@ -86,11 +133,11 @@ def mail(cfg, state):
                 qs = parse_qs(urlparse(href).query)
                 for k in ("url", "u", "target", "redirect"):
                     if k in qs: href = unquote(qs[k][0]); break
-                if not re.search(r"(avito|pomogatel|youla)\.", href): continue
-                m = re.search(r"(\d{7,})", href)
+                if not re.search("(avito|pomogatel|youla)[.]", href): continue
+                m = re.search("([0-9]{7,})", href)
                 sid = m.group(1) if m else hashlib.sha1(href.encode()).hexdigest()[:12]
                 out.append(_item("mail:" + sender.split(".")[0], sid, title, href, title))
-            M.store(num, "+FLAGS", r"\Seen")
+            M.store(num, "+FLAGS", chr(92) + "Seen")   # chr(92) = обратный слэш
     M.logout()
     return out
 
@@ -99,7 +146,7 @@ def web(cfg, state):
     out = []
     for f in cfg["sources"].get("feeds", []):
         try:
-            r = requests.get(f["url"], headers=UA, timeout=30); r.raise_for_status()
+            r = requests.get(f["url"], headers=BROWSER, timeout=30); r.raise_for_status()
             if f["type"] == "rss":
                 for it in ET.fromstring(r.content).iter("item"):
                     link = (it.findtext("link") or "").strip()
@@ -150,7 +197,7 @@ def tg(cfg, state):
     import asyncio, tg_client
     return asyncio.run(tg_client.run(cfg, state))
 
-# ── Приём извне: VPS / iOS Shortcut / ручной репост ─────────────────────
+# ── Приём извне: Shortcut / ручной репост / внешний парсер ──────────────
 def inbox(cfg, state):
     if not os.path.exists("inbox.json"): return []
     data = json.load(open("inbox.json", encoding="utf-8"))
