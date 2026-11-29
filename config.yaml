@@ -1,54 +1,54 @@
 filters:
   include_any: ["нян", "бебиситтер", "baby-sitter", "гувернантк",
                 "присмотр за ребен", "забрать из садик", "забирать из садик",
-                "отвести в садик", "сопровождение ребен"]
+                "отвести в садик", "сопровождение ребен", "автоняня"]
   exclude_any: ["ищу работу", "предлагаю услуги", "услуги няни", "резюме",
-                "сиделка", "для пожил", "лежач", "собак", "кошк", "вахта",
-                "сочи", "анапа", "новороссийск", "армавир", "ростов-на-дону"]
-  exclude_agency: false     # true — отсеять кадровые агентства
+                "сиделка", "для пожил", "лежач", "собак", "кошк",
+                "сочи", "анапа", "новороссийск", "армавир", "ростов-на-дону",
+                "г москва", "в москву"]
+  exclude_agency: false
   max_age_days: 14
 
 boost:
-  districts: ["фмр", "фестивальн", "юмр", "юбилейн", "цмр", "центральн",
-              "гмр", "гидростро", "кмр", "комсомольск", "энка", "жукова",
-              "пашковск", "любимово", "музыкальн"]
-  plus: ["семья", "частное лицо", "без проживания", "будни", "неполный день", "садик"]
-  minus: ["агентств", "подбор персонал", "испытательный срок без оплат"]
+  districts: ["ккб", "гмр", "юмр", "цмр", "чмр", "кмр", "смр", "пмр", "ипподром",
+              "горгаз", "красная площадь", "немецкая деревня", "сады калинина",
+              "старый центр", "российская", "аврора", "фмр", "фестивальн", "юбилейн"]
+  plus: ["от частного лица", "частное лицо", "семья", "без проживания",
+         "будни", "неполный день", "садик", "дошкольн"]
+  minus: ["агентств", "от рекрутера", "с проживанием", "вахта", "ночные смены"]
 
 notify:
-  quiet_hours: [23, 8]      # Краснодар, UTC+3
-  max_per_run: 20
+  quiet_hours: [23, 8]
+  max_per_run: 15
 
 sources:
+  pomogatel:
+    enabled: true
+    urls:
+      - "https://pomogatel.ru/vakansii/nyanya/krasnodar/"
+      - "https://pomogatel.ru/vakansii/nyanya/krasnodar/v_rajone_gmr/"
+
+  tg:
+    enabled: true
+    limit: 40
+    chats: []
+
+  vk:
+    enabled: false
+    groups: []
+
+  mail_unused: {}
+
+  imap:
+    enabled: false
+    host: imap.mail.ru
+    mailbox: INBOX
+    senders: ["avito.ru", "pomogatel.ru", "youla.ru"]
+
   hh:
     enabled: false
     area: Краснодар
     days: 3
     queries: ["няня", "бебиситтер", "гувернантка", "помощница по дому"]
 
-  imap:                     # письма Авито / Помогателя по сохранённым поискам
-    enabled: true
-    host: imap.mail.ru
-    mailbox: INBOX
-    senders: ["avito.ru", "pomogatel.ru", "youla.ru"]
-
-  tg:                       # городские чаты через Telethon
-    enabled: true
-    limit: 40
-    chats: []               # заполнишь на шаге 6
-    # два формата:
-    # - "public_channel"                                        # публичный, по username
-    # - {id: 1234567890, access_hash: 987654321, kind: channel, title: "Няни КРД"}
-
-  vk:
-    enabled: false
-    groups: []
-
-  feeds: []                 # сюда позже HTML/RSS Помогателя
-  # - name: pomogatel
-  #   type: html
-  #   url: "https://www.pomogatel.ru/..."   # реальный URL поиска по Краснодару
-  #   item: "div.vacancy"                   # селекторы снять в DevTools
-  #   title: "a.title"
-  #   link: "a.title@href"
-  #   text: ".descr"
+  feeds: []
