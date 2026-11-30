@@ -1,16 +1,19 @@
-"""python make_session.py  →  выдаст TG_SESSION и список чатов для config.yaml"""
+"""Запустить ОДИН раз локально: python make_session.py"""
 import asyncio
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat
 
+
 async def main():
     api_id = int(input("API_ID: ").strip())
     api_hash = input("API_HASH: ").strip()
     async with TelegramClient(StringSession(), api_id, api_hash) as client:
-        print("\n=== TG_SESSION → в секреты GitHub. НИКОМУ не показывать ===\n")
+        print()
+        print("=== TG_SESSION -> в секреты GitHub, никому не показывать ===")
         print(client.session.save())
-        print("\n=== Чаты, в которых состоит аккаунт → в config.yaml ===\n")
+        print()
+        print("=== ЧАТЫ -> нужные строки в config.yaml (sources.tg.chats) ===")
         async for d in client.iter_dialogs(limit=300):
             e = d.entity
             if isinstance(e, Channel):
@@ -19,5 +22,6 @@ async def main():
                 print(f'- {{id: {e.id}, kind: chat, title: "{e.title}"}}')
             elif getattr(e, "username", None):
                 print(f'- "{e.username}"   # {d.name}')
+
 
 asyncio.run(main())
