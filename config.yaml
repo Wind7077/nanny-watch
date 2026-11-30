@@ -12,7 +12,8 @@ filters:
 boost:
   districts: ["ккб", "гмр", "юмр", "цмр", "чмр", "кмр", "смр", "пмр", "ипподром",
               "горгаз", "красная площадь", "немецкая деревня", "сады калинина",
-              "старый центр", "российская", "аврора", "фмр", "фестивальн", "юбилейн"]
+              "старый центр", "российская", "аврора", "фмр", "фестивальн",
+              "юбилейн", "прикубанск", "карасунск", "западн"]
   plus: ["от частного лица", "частное лицо", "семья", "без проживания",
          "будни", "неполный день", "садик", "дошкольн"]
   minus: ["агентств", "от рекрутера", "с проживанием", "вахта", "ночные смены"]
@@ -28,6 +29,14 @@ sources:
       - "https://pomogatel.ru/vakansii/nyanya/krasnodar/"
       - "https://pomogatel.ru/vakansii/nyanya/krasnodar/v_rajone_gmr/"
 
+  avito:
+    enabled: true
+    city: krasnodar
+    pause: 10
+    urls:
+      - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
+      - "https://www.avito.ru/krasnodar/vakansii?q=%D0%B1%D0%B5%D0%B1%D0%B8%D1%81%D0%B8%D1%82%D1%82%D0%B5%D1%80&s=104&localPriority=1"
+
   tg:
     enabled: true
     limit: 40
@@ -36,8 +45,6 @@ sources:
   vk:
     enabled: false
     groups: []
-
-  mail_unused: {}
 
   imap:
     enabled: false
