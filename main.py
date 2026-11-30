@@ -30,16 +30,20 @@ def fp(i):
     return "fp:" + p[0] if p else None
 
 
-def ok(i, f, now):
+def check(i, f, now):
     t = norm(i["title"] + " " + i["text"] + " " + i["company"])
     inc = [norm(k) for k in f.get("include_any", [])]
     exc = [norm(k) for k in f.get("exclude_any", [])]
-    if inc and not any(k in t for k in inc): return False
-    if any(k in t for k in exc): return False
+    if inc and not any(k in t for k in inc):
+        return "не по теме", []
+    hits = [k for k in exc if k in t]
+    if hits:
+        return "стоп-слова", hits
     if f.get("exclude_agency") and any(k in t for k in ("агентств", "кадров", "подбор персонал", "от рекрутера")):
-        return False
-    if i["ts"] and now - i["ts"] > f.get("max_age_days", 14) * 86400: return False
-    return True
+        return "агентство", []
+    if i["ts"] and now - i["ts"] > f.get("max_age_days", 21) * 86400:
+        return "старше срока", []
+    return "", []
 
 
 def score(i, b):
@@ -91,7 +95,14 @@ def main():
     cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
     seen = state.setdefault("seen", {})
-    first, now, errors = not seen, int(time.time()), []
+    first = not seen and not state.get("filters_ver")
+    fver = cfg["filters"].get("version", 1)
+    if state.get("filters_ver") != fver:
+        print(f"[reset] версия фильтров {fver} — память очищена, показываю всё заново")
+        seen.clear()
+        state["filters_ver"] = fver
+
+    now, errors = int(time.time()), []
     only = os.environ.get("ONLY_SOURCE")
     items = []
     for n in ([only] if only else SOURCES):
@@ -103,17 +114,34 @@ def main():
             errors.append(f"{n}: {type(e).__name__}: {e}")
             print(f"[{n}] ERROR {e}")
 
-    uniq = {}
-    for i in items: uniq.setdefault(key(i), i)
-    fresh = []
+    uniq, dupes = {}, 0
+    for i in items:
+        k = key(i)
+        if k in uniq: dupes += 1
+        else: uniq[k] = i
+
+    fresh, why, words, already = [], {}, {}, 0
     for k, i in uniq.items():
         f = fp(i)
-        if k in seen or (f and f in seen): continue
-        if not ok(i, cfg["filters"], now): seen[k] = now; continue
+        if k in seen or (f and f in seen):
+            already += 1
+            continue
+        reason, hits = check(i, cfg["filters"], now)
+        if reason:
+            why[reason] = why.get(reason, 0) + 1
+            for w in hits: words[w] = words.get(w, 0) + 1
+            continue
         i["_score"] = score(i, cfg.get("boost", {}))
         fresh.append(i)
     fresh.sort(key=lambda x: (-x["_score"], -x["ts"]))
     if first: fresh = fresh[:3]
+
+    parts = [f"собрано {len(items)}", f"дублей {dupes}", f"уже отправлено {already}"]
+    parts += [f"{k}: {v}" for k, v in why.items()]
+    parts.append(f"НОВЫХ {len(fresh)}")
+    print("[воронка] " + " | ".join(parts))
+    if words:
+        print("[стоп-слова] " + ", ".join(f"{w}: {n}" for w, n in sorted(words.items(), key=lambda x: -x[1])))
 
     q = cfg["notify"].get("quiet_hours")
     h = datetime.now(TZ).hour
@@ -134,11 +162,8 @@ def main():
         for i in shown:
             seen[key(i)] = now
             if fp(i): seen[fp(i)] = now
-
-    hold = {key(i) for i in fresh} - {key(i) for i in shown}
-    for k in uniq:
-        if k not in hold: seen.setdefault(k, now)
-    if hold: print(f"на следующий прогон отложено {len(hold)}")
+    left = len(fresh) - len(shown)
+    if left: print(f"на следующий прогон отложено {left}")
 
     state["seen"] = {k: v for k, v in seen.items() if v > now - 45 * 86400}
     if len(state["seen"]) > 20000:
@@ -149,7 +174,6 @@ def main():
     state["err_sig"] = sig
     state["updated"] = datetime.now(TZ).isoformat(timespec="seconds")
     STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    print(f"итого: {len(items)} собрано, {len(fresh)} новых")
 
 
 if __name__ == "__main__":
