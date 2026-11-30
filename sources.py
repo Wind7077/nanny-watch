@@ -13,7 +13,7 @@ BROWSER = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
-AVITO_PROFILES = ["safari180_ios", "safari17_2_ios", "chrome"]
+AVITO_IMP = "safari180_ios"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
           "sochi": "Сочи", "ekaterinburg": "Екатеринбург", "novosibirsk": "Новосибирск",
           "rostov-na-donu": "Ростов-на-Дону", "kazan": "Казань"}
@@ -91,7 +91,7 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── Авито: повторы, паузы после блокировки, ротация только при успехе ───
+# ── Авито: один запрос, чистая сессия, интервал 30 мин ──────────────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
@@ -100,12 +100,13 @@ def avito(cfg, state):
     from curl_cffi import requests as cq
     now = int(time.time())
 
-    until = int(state.get("avito_pause_until", 0))
-    if now < until:
-        print(f"[avito] антибот: пауза ещё {(until - now) // 60} мин")
+    gap = int(c.get("min_gap_min", 30)) * 60
+    prev = int(state.get("avito_try_ts", 0))
+    if now - prev < gap:
+        print(f"[avito] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
         return []
+    state["avito_try_ts"] = now
 
-    marker = "window.__initialData__ = "
     n = int(state.get("avito_rot", 0)) % len(urls)
     url = urls[n]
     slug = url.split("avito.ru/")[-1].split("/")[0].split("?")[0]
@@ -113,68 +114,61 @@ def avito(cfg, state):
 
     proxy = os.environ.get("AVITO_PROXY")
     proxies = {"http": proxy, "https": proxy} if proxy else None
-    saved = state.get("avito_cookies") or {}
 
-    out, ok, code = [], False, 0
-    for attempt, imp in enumerate(AVITO_PROFILES, 1):
-        try:
-            s = cq.Session(impersonate=imp)
-            for k, v in saved.items():
+    out = []
+    try:
+        s = cq.Session(impersonate=AVITO_IMP)
+        if proxy:
+            for k, v in (state.get("avito_cookies") or {}).items():
                 try: s.cookies.set(k, v)
                 except Exception: pass
-            r = s.get(url, timeout=40, proxies=proxies)
-            code = r.status_code
-            if code == 200:
-                state["avito_cookies"] = dict(s.cookies)
-                html = r.text
-                p = html.find(marker)
-                if p < 0:
-                    print("[avito] 200, но нет __initialData__"); break
-                raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
-                data = json.loads(raw)
-                items = (data.get("search") or {}).get("allItems") or {}
-                for obj in items.values():
-                    v = obj.get("value") or {}
-                    path = v.get("uri_mweb") or ""
-                    if not path.startswith("/" + slug + "/"): continue
-                    loc = v.get("location") or " · ".join(
-                        g.get("content", "") for g in (v.get("geoReferences") or []))
-                    place = city + (", " + loc if loc else "")
-                    seller = (v.get("sellerInfo") or {}).get("displayName") or ""
-                    company = seller + (" (агентство)" if v.get("userType") == "company" else "")
-                    text = " ".join(x for x in (v.get("schedule", ""),
-                                                (v.get("keyAttributes") or {}).get("text", ""),
-                                                v.get("description") or "") if x)
-                    out.append(_item("avito", v.get("id"), v.get("title", ""),
-                                     "https://www.avito.ru" + path.split("?")[0],
-                                     text=text[:600], salary=v.get("price") or "",
-                                     company=company, place=place, ts=int(v.get("time") or 0)))
-                ok = True
-                print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {imp})")
-                break
-            pow_hit = "pow_challenge" in dict(s.cookies)
-            print(f"[avito:{city}] {code} попытка {attempt}/{len(AVITO_PROFILES)} ({imp})"
-                  + (" — proof-of-work challenge" if pow_hit else ""))
-        except Exception as e:
-            print(f"[avito:{city}] {type(e).__name__}: {e}")
-        if attempt < len(AVITO_PROFILES):
-            time.sleep(20)
+        r = s.get(url, timeout=40, proxies=proxies)
 
-    if ok:
+        if r.status_code != 200:
+            pow_hit = "pow_challenge" in dict(s.cookies)
+            print(f"[avito:{city}] {r.status_code}"
+                  + (" — задачка антибота" if pow_hit else "")
+                  + f", заход {n + 1}/{len(urls)} пропущен, повторим на следующем интервале")
+            state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+            last_ok = int(state.get("avito_ok_ts", now))
+            if now - last_ok > 86400:
+                raise RuntimeError("Авито недоступен больше суток. Помогатель работает, объявления идут.")
+            return []
+
+        if proxy:
+            state["avito_cookies"] = dict(s.cookies)
+        html = r.text
+        marker = "window.__initialData__ = "
+        p = html.find(marker)
+        if p < 0:
+            print("[avito] 200, но нет __initialData__"); return []
+        raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+        data = json.loads(raw)
+        items = (data.get("search") or {}).get("allItems") or {}
+        for obj in items.values():
+            v = obj.get("value") or {}
+            path = v.get("uri_mweb") or ""
+            if not path.startswith("/" + slug + "/"): continue
+            loc = v.get("location") or " · ".join(
+                g.get("content", "") for g in (v.get("geoReferences") or []))
+            place = city + (", " + loc if loc else "")
+            seller = (v.get("sellerInfo") or {}).get("displayName") or ""
+            company = seller + (" (агентство)" if v.get("userType") == "company" else "")
+            text = " ".join(x for x in (v.get("schedule", ""),
+                                        (v.get("keyAttributes") or {}).get("text", ""),
+                                        v.get("description") or "") if x)
+            out.append(_item("avito", v.get("id"), v.get("title", ""),
+                             "https://www.avito.ru" + path.split("?")[0],
+                             text=text[:600], salary=v.get("price") or "",
+                             company=company, place=place, ts=int(v.get("time") or 0)))
         state["avito_rot"] = (n + 1) % len(urls)
-        state["avito_fail"] = 0
         state["avito_ok_ts"] = now
-        state.pop("avito_pause_until", None)
-    else:
-        fails = int(state.get("avito_fail", 0)) + 1
-        state["avito_fail"] = fails
-        pause = min(3600 * (2 ** (fails - 1)), 6 * 3600)
-        state["avito_pause_until"] = now + pause
-        print(f"[avito] блокировка #{fails}, пауза {pause // 3600} ч. "
-              f"Объявления не теряются: лента по дате, догоним при первом успехе.")
-        if fails >= 3:
-            raise RuntimeError(f"Авито недоступен {fails} раз подряд (код {code}). "
-                               f"Помогатель работает, объявления идут.")
+        state["avito_fail"] = 0
+        print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)})")
+    except RuntimeError:
+        raise
+    except Exception as e:
+        print(f"[avito:{city}] {type(e).__name__}: {e}")
     return out
 
 
