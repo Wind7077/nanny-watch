@@ -13,9 +13,12 @@ BROWSER = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
+AVITO_IMP = "safari180_ios"
+
 
 def strip(s):
     return re.sub("<[^>]+>", "", s or "").strip()
+
 
 def _ts(x):
     if not x: return 0
@@ -25,10 +28,12 @@ def _ts(x):
         try: return int(parsedate_to_datetime(x).timestamp())
         except Exception: return 0
 
+
 def _item(source, id, title, url, text="", salary="", company="", place="", ts=0):
     return dict(source=source, id=str(id), title=strip(title)[:200], url=url,
                 text=strip(text)[:600], salary=salary, company=strip(company),
                 place=place, ts=ts or 0)
+
 
 def _salary(s):
     if not s: return ""
@@ -39,6 +44,7 @@ def _salary(s):
     if a: return f"от {f(a)} {cur}"
     if b: return f"до {f(b)} {cur}"
     return ""
+
 
 # ── Помогатель.ру ───────────────────────────────────────────────────────
 def pomogatel(cfg, state):
@@ -79,35 +85,134 @@ def pomogatel(cfg, state):
             print(f"[pomogatel] {type(e).__name__}: {e}")
     return out
 
-# ── hh.ru (с GitHub отдаёт 403, выключен в конфиге) ─────────────────────
-def hh(cfg, state):
-    c = cfg["sources"].get("hh") or {}
+
+# ── Авито: curl_cffi + JSON из window.__initialData__ ───────────────────
+def avito(cfg, state):
+    c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
-    s = requests.Session(); s.headers.update(UA)
-    aid = state.get("hh_area")
-    if not aid:
-        j = s.get("https://api.hh.ru/suggests/areas",
-                  params={"text": c.get("area", "Краснодар")}, timeout=20).json()
-        aid = j["items"][0]["id"]; state["hh_area"] = aid
+    from curl_cffi import requests as cq
+    slug = c.get("city", "krasnodar")
+    sess = cq.Session(impersonate=AVITO_IMP)
+    marker = "window.__initialData__ = "
     out = []
-    for q in c["queries"]:
-        r = s.get("https://api.hh.ru/vacancies", timeout=30, params={
-            "text": q, "area": aid, "search_field": "name",
-            "period": c.get("days", 3), "per_page": 50, "order_by": "publication_time"})
-        if r.status_code != 200:
-            print(f"[hh] {r.status_code}: {r.text[:120]}"); continue
-        for v in r.json().get("items", []):
-            sn = v.get("snippet") or {}
-            out.append(_item("hh", v["id"], v["name"], v["alternate_url"],
-                             f'{sn.get("requirement","")} {sn.get("responsibility","")}',
-                             _salary(v.get("salary")),
-                             (v.get("employer") or {}).get("name", ""),
-                             (v.get("area") or {}).get("name", ""),
-                             _ts(v.get("published_at"))))
-        time.sleep(0.5)
+    for url in c.get("urls", []):
+        try:
+            r = sess.get(url, timeout=40)
+            if r.status_code != 200:
+                print(f"[avito] {r.status_code} {url}")
+                if r.status_code in (429, 439):
+                    print("[avito] пауза до следующего прогона"); break
+                continue
+            html = r.text
+            p = html.find(marker)
+            if p < 0:
+                print("[avito] нет __initialData__"); continue
+            raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+            data = json.loads(raw)
+            items = (data.get("search") or {}).get("allItems") or {}
+            got = 0
+            for obj in items.values():
+                v = obj.get("value") or {}
+                path = v.get("uri_mweb") or ""
+                if not path.startswith("/" + slug + "/"): continue
+                place = v.get("location") or " · ".join(
+                    g.get("content", "") for g in (v.get("geoReferences") or []))
+                seller = (v.get("sellerInfo") or {}).get("displayName") or ""
+                company = seller + (" (агентство)" if v.get("userType") == "company" else "")
+                text = " ".join(x for x in (v.get("schedule", ""),
+                                            (v.get("keyAttributes") or {}).get("text", ""),
+                                            v.get("description") or "") if x)
+                out.append(_item("avito", v.get("id"), v.get("title", ""),
+                                 "https://www.avito.ru" + path.split("?")[0],
+                                 text=text[:600], salary=v.get("price") or "",
+                                 company=company, place=place, ts=int(v.get("time") or 0)))
+                got += 1
+            print(f"[avito] {got} объявлений {url}")
+        except Exception as e:
+            print(f"[avito] {type(e).__name__}: {e}")
+        time.sleep(c.get("pause", 10))
     return out
 
-# ── Почта: сохранённые поиски Авито / Помогателя / Юлы ──────────────────
+
+# ── Telegram-чаты через Telethon ────────────────────────────────────────
+async def _tg_run(cfg, state):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.errors import FloodWaitError
+    from telethon.tl.types import InputPeerChannel, InputPeerChat
+
+    c = cfg["sources"].get("tg") or {}
+    api_id = os.environ.get("TG_API_ID")
+    api_hash = os.environ.get("TG_API_HASH")
+    sess = os.environ.get("TG_SESSION")
+    if not (c.get("enabled") and api_id and api_hash and sess and c.get("chats")): return []
+    last, out = state.setdefault("tg_last", {}), []
+
+    async with TelegramClient(StringSession(sess), int(api_id), api_hash) as client:
+        if not await client.is_user_authorized():
+            raise RuntimeError("TG_SESSION недействительна — перегенерируй make_session.py")
+        for chat in c["chats"]:
+            label = chat if isinstance(chat, str) else chat.get("title", str(chat.get("id")))
+            try:
+                if isinstance(chat, dict):
+                    ent = (InputPeerChannel(int(chat["id"]), int(chat["access_hash"]))
+                           if chat.get("kind") == "channel" else InputPeerChat(int(chat["id"])))
+                    uname, ent_id, name = None, int(chat["id"]), label
+                else:
+                    ent = await client.get_entity(chat)
+                    uname, ent_id = getattr(ent, "username", None), getattr(ent, "id", 0)
+                    name = getattr(ent, "title", str(chat))
+                cursor = int(last.get(str(label), 0))
+                mx, n = cursor, 0
+                async for m in client.iter_messages(ent, limit=c.get("limit", 40), min_id=cursor):
+                    txt = (m.message or "").strip()
+                    mx = max(mx, m.id)
+                    if len(txt) < 25: continue
+                    url = (f"https://t.me/{uname}/{m.id}" if uname
+                           else f'https://t.me/c/{str(ent_id).removeprefix("-100")}/{m.id}')
+                    out.append(_item("tg", f"{ent_id}_{m.id}", txt.splitlines()[0][:150], url,
+                                     text=txt[:600], company=name,
+                                     ts=int(m.date.timestamp()) if m.date else 0))
+                    n += 1
+                last[str(label)] = mx
+                print(f"[tg:{label}] +{n}")
+            except FloodWaitError as e:
+                print(f"[tg:{label}] FloodWait {e.seconds}s")
+                if e.seconds > 120: break
+            except Exception as e:
+                print(f"[tg:{label}] {type(e).__name__}: {e}")
+    return out
+
+
+def tg(cfg, state):
+    import asyncio
+    return asyncio.run(_tg_run(cfg, state))
+
+
+# ── VK ──────────────────────────────────────────────────────────────────
+def vk(cfg, state):
+    c = cfg["sources"].get("vk") or {}
+    tok = os.environ.get("VK_TOKEN")
+    if not (c.get("enabled") and tok and c.get("groups")): return []
+    out = []
+    for g in c["groups"]:
+        owner = g
+        if isinstance(g, str) and not g.lstrip("-").isdigit():
+            j = requests.get("https://api.vk.com/method/utils.resolveScreenName",
+                             params={"screen_name": g, "access_token": tok, "v": "5.199"},
+                             timeout=20).json().get("response") or {}
+            owner = -j["object_id"] if j.get("type") == "group" else j.get("object_id")
+        j = requests.get("https://api.vk.com/method/wall.get",
+                         params={"owner_id": owner, "count": 50, "access_token": tok, "v": "5.199"},
+                         timeout=20).json()
+        for p in (j.get("response") or {}).get("items", []):
+            t = p.get("text", "")
+            out.append(_item("vk", f'{owner}_{p["id"]}', t[:90],
+                             f'https://vk.com/wall{owner}_{p["id"]}', t, ts=p.get("date", 0)))
+    return out
+
+
+# ── Почта: сохранённые поиски ───────────────────────────────────────────
 def mail(cfg, state):
     c = cfg["sources"].get("imap") or {}
     user, pwd = os.environ.get("IMAP_USER"), os.environ.get("IMAP_PASS")
@@ -137,9 +242,10 @@ def mail(cfg, state):
                 m = re.search("([0-9]{7,})", href)
                 sid = m.group(1) if m else hashlib.sha1(href.encode()).hexdigest()[:12]
                 out.append(_item("mail:" + sender.split(".")[0], sid, title, href, title))
-            M.store(num, "+FLAGS", chr(92) + "Seen")   # chr(92) = обратный слэш
+            M.store(num, "+FLAGS", chr(92) + "Seen")
     M.logout()
     return out
+
 
 # ── Универсальный RSS / HTML ────────────────────────────────────────────
 def web(cfg, state):
@@ -170,34 +276,8 @@ def web(cfg, state):
             print(f"[web:{f['name']}] {e}")
     return out
 
-# ── VK ──────────────────────────────────────────────────────────────────
-def vk(cfg, state):
-    c = cfg["sources"].get("vk") or {}
-    tok = os.environ.get("VK_TOKEN")
-    if not (c.get("enabled") and tok and c.get("groups")): return []
-    out = []
-    for g in c["groups"]:
-        owner = g
-        if isinstance(g, str) and not g.lstrip("-").isdigit():
-            j = requests.get("https://api.vk.com/method/utils.resolveScreenName",
-                             params={"screen_name": g, "access_token": tok, "v": "5.199"},
-                             timeout=20).json().get("response") or {}
-            owner = -j["object_id"] if j.get("type") == "group" else j.get("object_id")
-        j = requests.get("https://api.vk.com/method/wall.get",
-                         params={"owner_id": owner, "count": 50, "access_token": tok, "v": "5.199"},
-                         timeout=20).json()
-        for p in (j.get("response") or {}).get("items", []):
-            t = p.get("text", "")
-            out.append(_item("vk", f'{owner}_{p["id"]}', t[:90],
-                             f'https://vk.com/wall{owner}_{p["id"]}', t, ts=p.get("date", 0)))
-    return out
 
-# ── Telegram-чаты (Telethon) ────────────────────────────────────────────
-def tg(cfg, state):
-    import asyncio, tg_client
-    return asyncio.run(tg_client.run(cfg, state))
-
-# ── Приём извне: Shortcut / ручной репост / внешний парсер ──────────────
+# ── Приём извне ─────────────────────────────────────────────────────────
 def inbox(cfg, state):
     if not os.path.exists("inbox.json"): return []
     data = json.load(open("inbox.json", encoding="utf-8"))
@@ -206,3 +286,32 @@ def inbox(cfg, state):
                   d.get("title", ""), d.get("url", ""), d.get("text", ""),
                   d.get("salary", ""), d.get("company", ""), d.get("place", ""), d.get("ts", 0))
             for d in data]
+
+
+# ── hh.ru (с GitHub отдаёт 403, выключен) ───────────────────────────────
+def hh(cfg, state):
+    c = cfg["sources"].get("hh") or {}
+    if not c.get("enabled"): return []
+    s = requests.Session(); s.headers.update(UA)
+    aid = state.get("hh_area")
+    if not aid:
+        j = s.get("https://api.hh.ru/suggests/areas",
+                  params={"text": c.get("area", "Краснодар")}, timeout=20).json()
+        aid = j["items"][0]["id"]; state["hh_area"] = aid
+    out = []
+    for q in c["queries"]:
+        r = s.get("https://api.hh.ru/vacancies", timeout=30, params={
+            "text": q, "area": aid, "search_field": "name",
+            "period": c.get("days", 3), "per_page": 50, "order_by": "publication_time"})
+        if r.status_code != 200:
+            print(f"[hh] {r.status_code}"); continue
+        for v in r.json().get("items", []):
+            sn = v.get("snippet") or {}
+            out.append(_item("hh", v["id"], v["name"], v["alternate_url"],
+                             f'{sn.get("requirement","")} {sn.get("responsibility","")}',
+                             _salary(v.get("salary")),
+                             (v.get("employer") or {}).get("name", ""),
+                             (v.get("area") or {}).get("name", ""),
+                             _ts(v.get("published_at"))))
+        time.sleep(0.5)
+    return out
