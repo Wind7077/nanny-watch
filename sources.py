@@ -86,51 +86,49 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── Авито: curl_cffi + JSON из window.__initialData__ ───────────────────
+# ── Авито: один запрос за прогон, по кругу ──────────────────────────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
+    urls = c.get("urls") or []
+    if not urls: return []
     from curl_cffi import requests as cq
     slug = c.get("city", "krasnodar")
-    sess = cq.Session(impersonate=AVITO_IMP)
     marker = "window.__initialData__ = "
+    n = int(state.get("avito_rot", 0)) % len(urls)
+    state["avito_rot"] = (n + 1) % len(urls)
+    url = urls[n]
     out = []
-    for url in c.get("urls", []):
-        try:
-            r = sess.get(url, timeout=40)
-            if r.status_code != 200:
-                print(f"[avito] {r.status_code} {url}")
-                if r.status_code in (429, 439):
-                    print("[avito] пауза до следующего прогона"); break
-                continue
-            html = r.text
-            p = html.find(marker)
-            if p < 0:
-                print("[avito] нет __initialData__"); continue
-            raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
-            data = json.loads(raw)
-            items = (data.get("search") or {}).get("allItems") or {}
-            got = 0
-            for obj in items.values():
-                v = obj.get("value") or {}
-                path = v.get("uri_mweb") or ""
-                if not path.startswith("/" + slug + "/"): continue
-                place = v.get("location") or " · ".join(
-                    g.get("content", "") for g in (v.get("geoReferences") or []))
-                seller = (v.get("sellerInfo") or {}).get("displayName") or ""
-                company = seller + (" (агентство)" if v.get("userType") == "company" else "")
-                text = " ".join(x for x in (v.get("schedule", ""),
-                                            (v.get("keyAttributes") or {}).get("text", ""),
-                                            v.get("description") or "") if x)
-                out.append(_item("avito", v.get("id"), v.get("title", ""),
-                                 "https://www.avito.ru" + path.split("?")[0],
-                                 text=text[:600], salary=v.get("price") or "",
-                                 company=company, place=place, ts=int(v.get("time") or 0)))
-                got += 1
-            print(f"[avito] {got} объявлений {url}")
-        except Exception as e:
-            print(f"[avito] {type(e).__name__}: {e}")
-        time.sleep(c.get("pause", 10))
+    try:
+        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=40)
+        if r.status_code != 200:
+            print(f"[avito] {r.status_code} {url}")
+            return []
+        html = r.text
+        p = html.find(marker)
+        if p < 0:
+            print("[avito] нет __initialData__"); return []
+        raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+        data = json.loads(raw)
+        items = (data.get("search") or {}).get("allItems") or {}
+        for obj in items.values():
+            v = obj.get("value") or {}
+            path = v.get("uri_mweb") or ""
+            if not path.startswith("/" + slug + "/"): continue
+            place = v.get("location") or " · ".join(
+                g.get("content", "") for g in (v.get("geoReferences") or []))
+            seller = (v.get("sellerInfo") or {}).get("displayName") or ""
+            company = seller + (" (агентство)" if v.get("userType") == "company" else "")
+            text = " ".join(x for x in (v.get("schedule", ""),
+                                        (v.get("keyAttributes") or {}).get("text", ""),
+                                        v.get("description") or "") if x)
+            out.append(_item("avito", v.get("id"), v.get("title", ""),
+                             "https://www.avito.ru" + path.split("?")[0],
+                             text=text[:600], salary=v.get("price") or "",
+                             company=company, place=place, ts=int(v.get("time") or 0)))
+        print(f"[avito] {len(out)} объявлений (запрос {n + 1}/{len(urls)})")
+    except Exception as e:
+        print(f"[avito] {type(e).__name__}: {e}")
     return out
 
 
