@@ -6,13 +6,16 @@ import sources
 
 STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
 PHONE = re.compile("(?:[+]7|8)[ ()-]*[0-9]{3}[ ()-]*[0-9]{3}[ -]*[0-9]{2}[ -]*[0-9]{2}")
-SOURCES = ["pomogatel", "tg", "vk", "mail", "web", "inbox", "hh"]
+SOURCES = ["pomogatel", "avito", "tg", "vk", "mail", "web", "inbox", "hh"]
+
 
 def norm(s):
     return " ".join((s or "").lower().replace("ё", "е").split())
 
+
 def key(i):
     return f'{i["source"]}:{i["id"]}'
+
 
 def phones(i):
     out = []
@@ -21,9 +24,11 @@ def phones(i):
         if len(d) == 11: out.append("+7" + d[1:])
     return list(dict.fromkeys(out))
 
+
 def fp(i):
     p = phones(i)
     return "fp:" + p[0] if p else None
+
 
 def ok(i, f, now):
     t = norm(i["title"] + " " + i["text"] + " " + i["company"])
@@ -36,6 +41,7 @@ def ok(i, f, now):
     if i["ts"] and now - i["ts"] > f.get("max_age_days", 14) * 86400: return False
     return True
 
+
 def score(i, b):
     t = norm(i["title"] + " " + i["text"] + " " + i["place"] + " " + i["company"])
     s = 0
@@ -44,6 +50,7 @@ def score(i, b):
     s -= sum(3 for k in b.get("minus", []) if norm(k) in t)
     if re.search("[0-9]{3,}", t): s += 1
     return s
+
 
 def card(i):
     badge = "🔥 " if i.get("_score", 0) >= 3 else ""
@@ -59,7 +66,8 @@ def card(i):
         L.append("<blockquote>" + html.escape(i["text"][:300]) + "</blockquote>")
     return "\n".join(L)
 
-def tg(text, url=None):
+
+def tg_send(text, url=None):
     tok = os.environ["TG_BOT_TOKEN"]
     chats = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
     sent = False
@@ -73,10 +81,11 @@ def tg(text, url=None):
             if r.status_code == 429:
                 time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1); continue
             if r.ok: sent = True
-            else: print("[tg]", r.status_code, r.text[:200])
+            else: print("[tg_send]", r.status_code, r.text[:200])
             break
         time.sleep(0.4)
     return sent
+
 
 def main():
     cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
@@ -87,9 +96,12 @@ def main():
     items = []
     for n in ([only] if only else SOURCES):
         try:
-            got = getattr(sources, n)(cfg, state); print(f"[{n}] {len(got)}"); items += got
+            got = getattr(sources, n)(cfg, state)
+            print(f"[{n}] {len(got)}")
+            items += got
         except Exception as e:
-            errors.append(f"{n}: {type(e).__name__}: {e}"); print(f"[{n}] ERROR {e}")
+            errors.append(f"{n}: {type(e).__name__}: {e}")
+            print(f"[{n}] ERROR {e}")
 
     uniq = {}
     for i in items: uniq.setdefault(key(i), i)
@@ -103,36 +115,42 @@ def main():
     fresh.sort(key=lambda x: (-x["_score"], -x["ts"]))
     if first: fresh = fresh[:3]
 
-    q = cfg["notify"].get("quiet_hours"); h = datetime.now(TZ).hour
+    q = cfg["notify"].get("quiet_hours")
+    h = datetime.now(TZ).hour
     quiet = bool(q) and (h >= q[0] or h < q[1])
     limit = cfg["notify"].get("max_per_run", 15)
+    batch = 15
+    shown = []
     if quiet:
         print(f"тихие часы: отложено {len(fresh)}")
     else:
         for i in fresh[:limit]:
-            tg(card(i), i["url"]); time.sleep(1.0)
+            tg_send(card(i), i["url"]); time.sleep(1.0)
         if len(fresh) > limit:
-            rest = fresh[limit:limit + 15]
-            tg(f"📦 Ещё {len(fresh) - limit}:\n" + "\n".join(
+            rest = fresh[limit:limit + batch]
+            tg_send(f"📦 Ещё {len(fresh) - limit} (в списке {len(rest)}):\n" + "\n".join(
                 f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in rest))
-        for i in fresh:
+        shown = fresh[:limit + batch]
+        for i in shown:
             seen[key(i)] = now
             if fp(i): seen[fp(i)] = now
 
-    pending = {key(i) for i in fresh} if quiet else set()
+    hold = {key(i) for i in fresh} - {key(i) for i in shown}
     for k in uniq:
-        if k not in pending: seen.setdefault(k, now)
+        if k not in hold: seen.setdefault(k, now)
+    if hold: print(f"на следующий прогон отложено {len(hold)}")
 
     state["seen"] = {k: v for k, v in seen.items() if v > now - 45 * 86400}
     if len(state["seen"]) > 20000:
         state["seen"] = dict(sorted(state["seen"].items(), key=lambda kv: -kv[1])[:20000])
     sig = hashlib.sha1("|".join(errors).encode()).hexdigest() if errors else ""
     if errors and state.get("err_sig") != sig:
-        tg("⚠️ Проблемы с источниками:\n" + html.escape("\n".join(errors))[:800])
+        tg_send("⚠️ Проблемы с источниками:\n" + html.escape("\n".join(errors))[:800])
     state["err_sig"] = sig
     state["updated"] = datetime.now(TZ).isoformat(timespec="seconds")
     STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     print(f"итого: {len(items)} собрано, {len(fresh)} новых")
+
 
 if __name__ == "__main__":
     main()
