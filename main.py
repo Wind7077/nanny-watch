@@ -120,7 +120,7 @@ def main():
         if k in uniq: dupes += 1
         else: uniq[k] = i
 
-    fresh, why, words, already = [], {}, {}, 0
+    fresh, why, words, already, dropped = [], {}, {}, 0, []
     for k, i in uniq.items():
         f = fp(i)
         if k in seen or (f and f in seen):
@@ -130,6 +130,8 @@ def main():
         if reason:
             why[reason] = why.get(reason, 0) + 1
             for w in hits: words[w] = words.get(w, 0) + 1
+            if reason == "не по теме":
+                dropped.append(f'{i["source"]}: {i["title"][:70]}')
             continue
         i["_score"] = score(i, cfg.get("boost", {}))
         fresh.append(i)
@@ -142,6 +144,10 @@ def main():
     print("[воронка] " + " | ".join(parts))
     if words:
         print("[стоп-слова] " + ", ".join(f"{w}: {n}" for w, n in sorted(words.items(), key=lambda x: -x[1])))
+    if dropped:
+        print("[не по теме] заголовки отсеянных:")
+        for d in dropped[:12]:
+            print("   ", d)
 
     q = cfg["notify"].get("quiet_hours")
     h = datetime.now(TZ).hour
