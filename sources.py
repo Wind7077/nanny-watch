@@ -1,4 +1,4 @@
-import os, re, json, time, hashlib, imaplib, email
+import os, re, json, time, random, hashlib, imaplib, email
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -17,6 +17,11 @@ AVITO_IMP = "safari180_ios"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
           "sochi": "Сочи", "ekaterinburg": "Екатеринбург", "novosibirsk": "Новосибирск",
           "rostov-na-donu": "Ростов-на-Дону", "kazan": "Казань"}
+PROXY_TXT = [
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/RU/data.txt",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.txt",
+]
+PROXY_JSON = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
 
 
 def strip(s):
@@ -91,7 +96,69 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── Авито: один запрос, чистая сессия, интервал 30 мин ──────────────────
+# ── Свежие российские прокси из публичных списков ───────────────────────
+def _ru_proxies(state):
+    now = int(time.time())
+    cache = state.get("proxy_cache") or {}
+    if now - int(cache.get("ts", 0)) < 1800 and cache.get("list"):
+        return cache["list"]
+    found = []
+    for u in PROXY_TXT:
+        try:
+            r = requests.get(u, timeout=15)
+            if r.status_code != 200: continue
+            for line in r.text.splitlines():
+                m = re.match("(socks5|socks4|https|http)://([0-9.]+:[0-9]+)", line.strip())
+                if m: found.append(m.group(1) + "://" + m.group(2))
+        except Exception as e:
+            print("[proxy] список недоступен:", type(e).__name__)
+    try:
+        r = requests.get(PROXY_JSON, timeout=20)
+        if r.status_code == 200:
+            for p in r.json():
+                geo = ((p.get("geolocation") or {}).get("country") or {}).get("iso_code")
+                if geo != "RU" or p.get("protocol") != "http": continue
+                hp = str(p.get("host")) + ":" + str(p.get("port"))
+                if p.get("username"):
+                    hp = str(p["username"]) + ":" + str(p.get("password") or "") + "@" + hp
+                found.append("http://" + hp)
+    except Exception as e:
+        print("[proxy] json недоступен:", type(e).__name__)
+    found = list(dict.fromkeys(found))
+    random.shuffle(found)
+    state["proxy_cache"] = {"ts": now, "list": found[:120]}
+    print(f"[proxy] свежих RU-прокси в списке: {len(found)}")
+    return state["proxy_cache"]["list"]
+
+
+def _avito_parse(html, slug, city):
+    marker = "window.__initialData__ = "
+    p = html.find(marker)
+    if p < 0: return None
+    raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+    data = json.loads(raw)
+    items = (data.get("search") or {}).get("allItems") or {}
+    out = []
+    for obj in items.values():
+        v = obj.get("value") or {}
+        path = v.get("uri_mweb") or ""
+        if not path.startswith("/" + slug + "/"): continue
+        loc = v.get("location") or " · ".join(
+            g.get("content", "") for g in (v.get("geoReferences") or []))
+        place = city + (", " + loc if loc else "")
+        seller = (v.get("sellerInfo") or {}).get("displayName") or ""
+        company = seller + (" (агентство)" if v.get("userType") == "company" else "")
+        text = " ".join(x for x in (v.get("schedule", ""),
+                                    (v.get("keyAttributes") or {}).get("text", ""),
+                                    v.get("description") or "") if x)
+        out.append(_item("avito", v.get("id"), v.get("title", ""),
+                         "https://www.avito.ru" + path.split("?")[0],
+                         text=text[:600], salary=v.get("price") or "",
+                         company=company, place=place, ts=int(v.get("time") or 0)))
+    return out
+
+
+# ── Авито: напрямую, потом через свежие RU-прокси ───────────────────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
@@ -112,64 +179,44 @@ def avito(cfg, state):
     slug = url.split("avito.ru/")[-1].split("/")[0].split("?")[0]
     city = CITIES.get(slug, slug)
 
-    proxy = os.environ.get("AVITO_PROXY")
-    proxies = {"http": proxy, "https": proxy} if proxy else None
+    paid = os.environ.get("AVITO_PROXY")
+    good = state.get("avito_good_proxy") or {}
+    candidates = []
+    if paid:
+        candidates.append(("платный", paid))
+    if good.get("url") and now - int(good.get("ts", 0)) < 21600:
+        candidates.append(("прошлый рабочий", good["url"]))
+    candidates.append(("напрямую", None))
+    if c.get("try_free_proxy"):
+        for px in _ru_proxies(state)[:int(c.get("proxy_tries", 6))]:
+            candidates.append(("free", px))
 
-    out = []
-    try:
-        s = cq.Session(impersonate=AVITO_IMP)
-        if proxy:
-            for k, v in (state.get("avito_cookies") or {}).items():
-                try: s.cookies.set(k, v)
-                except Exception: pass
-        r = s.get(url, timeout=40, proxies=proxies)
+    for label, px in candidates:
+        proxies = {"http": px, "https": px} if px else None
+        try:
+            s = cq.Session(impersonate=AVITO_IMP)
+            r = s.get(url, timeout=(8 if px else 40), proxies=proxies)
+            if r.status_code != 200:
+                print(f"[avito:{city}] {label}: {r.status_code}")
+                continue
+            out = _avito_parse(r.text, slug, city)
+            if out is None:
+                print(f"[avito:{city}] {label}: 200, но данные не разобрались")
+                continue
+            state["avito_rot"] = (n + 1) % len(urls)
+            state["avito_ok_ts"] = now
+            state["avito_fail"] = 0
+            if px and px != paid:
+                state["avito_good_proxy"] = {"url": px, "ts": now}
+            print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {label})")
+            return out
+        except Exception as e:
+            print(f"[avito:{city}] {label}: {type(e).__name__}")
+        time.sleep(1)
 
-        if r.status_code != 200:
-            pow_hit = "pow_challenge" in dict(s.cookies)
-            print(f"[avito:{city}] {r.status_code}"
-                  + (" — задачка антибота" if pow_hit else "")
-                  + f", заход {n + 1}/{len(urls)} пропущен, повторим на следующем интервале")
-            state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-            last_ok = int(state.get("avito_ok_ts", now))
-            if now - last_ok > 86400:
-                raise RuntimeError("Авито недоступен больше суток. Помогатель работает, объявления идут.")
-            return []
-
-        if proxy:
-            state["avito_cookies"] = dict(s.cookies)
-        html = r.text
-        marker = "window.__initialData__ = "
-        p = html.find(marker)
-        if p < 0:
-            print("[avito] 200, но нет __initialData__"); return []
-        raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
-        data = json.loads(raw)
-        items = (data.get("search") or {}).get("allItems") or {}
-        for obj in items.values():
-            v = obj.get("value") or {}
-            path = v.get("uri_mweb") or ""
-            if not path.startswith("/" + slug + "/"): continue
-            loc = v.get("location") or " · ".join(
-                g.get("content", "") for g in (v.get("geoReferences") or []))
-            place = city + (", " + loc if loc else "")
-            seller = (v.get("sellerInfo") or {}).get("displayName") or ""
-            company = seller + (" (агентство)" if v.get("userType") == "company" else "")
-            text = " ".join(x for x in (v.get("schedule", ""),
-                                        (v.get("keyAttributes") or {}).get("text", ""),
-                                        v.get("description") or "") if x)
-            out.append(_item("avito", v.get("id"), v.get("title", ""),
-                             "https://www.avito.ru" + path.split("?")[0],
-                             text=text[:600], salary=v.get("price") or "",
-                             company=company, place=place, ts=int(v.get("time") or 0)))
-        state["avito_rot"] = (n + 1) % len(urls)
-        state["avito_ok_ts"] = now
-        state["avito_fail"] = 0
-        print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)})")
-    except RuntimeError:
-        raise
-    except Exception as e:
-        print(f"[avito:{city}] {type(e).__name__}: {e}")
-    return out
+    state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+    print(f"[avito] заход {n + 1}/{len(urls)} не удался, повторим на следующем интервале")
+    return out if False else []
 
 
 # ── Telegram-чаты через Telethon ────────────────────────────────────────
@@ -276,7 +323,7 @@ def mail(cfg, state):
                 qs = parse_qs(urlparse(href).query)
                 for k in ("url", "u", "target", "redirect"):
                     if k in qs: href = unquote(qs[k][0]); break
-                if not re.search("(avito|pomogatel|youla)[.]", href): continue
+                if not re.search("(avito|pomogatel|youla|hh)[.]", href): continue
                 m = re.search("([0-9]{7,})", href)
                 sid = m.group(1) if m else hashlib.sha1(href.encode()).hexdigest()[:12]
                 out.append(_item("mail:" + sender.split(".")[0], sid, title, href, title))
