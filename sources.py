@@ -92,11 +92,14 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── VLESS-туннель через xray ────────────────────────────────────────────
+# ── xray бинарник ───────────────────────────────────────────────────────
 def _xray_ready():
     if os.path.exists("xr/xray"): return True
     try:
         z = requests.get(XRAY_URL, timeout=90)
+        if z.status_code != 200:
+            print(f"[vless] xray не скачался: HTTP {z.status_code}")
+            return False
         zipfile.ZipFile(io.BytesIO(z.content)).extractall("xr")
         os.chmod("xr/xray", 0o755)
         print("[vless] xray скачан")
@@ -106,6 +109,7 @@ def _xray_ready():
         return False
 
 
+# ── Парсер VLESS URL (безопасный, без падений) ──────────────────────────
 def _unbracket(line):
     if "@[" not in line: return line
     head, tail = line.split("@[", 1)
@@ -117,10 +121,17 @@ def _unbracket(line):
 
 
 def _vless_nodes(src):
+    if not src: return []
     try:
-        txt = requests.get(src, timeout=90).text
+        r = requests.get(src, timeout=30)
+        if r.status_code != 200:
+            print(f"[vless] список недоступен: HTTP {r.status_code}")
+            return []
+        txt = r.text
     except Exception as e:
-        print("[vless] список недоступен:", type(e).__name__); return []
+        print("[vless] список недоступен:", type(e).__name__)
+        return []
+
     pref, rest, bad, total = [], [], 0, 0
     CAP = 1500
     for line in txt.splitlines():
@@ -172,12 +183,16 @@ def _vless_nodes(src):
     return nodes
 
 
+# ── Парсер HTML Авито ───────────────────────────────────────────────────
 def _avito_parse(html, slug, city):
     marker = "window.__initialData__ = "
     p = html.find(marker)
     if p < 0: return None
-    raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
-    data = json.loads(raw)
+    try:
+        raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+        data = json.loads(raw)
+    except Exception:
+        return None
     items = (data.get("search") or {}).get("allItems") or {}
     out = []
     for obj in items.values():
@@ -199,16 +214,20 @@ def _avito_parse(html, slug, city):
     return out
 
 
-# ── Авито: напрямую, затем через VLESS-туннель (как в рабочем тесте) ────
+# ── Авито: напрямую → через vless-туннель → платный прокси ─────────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
-    if not c.get("enabled"): return []
+    if not c.get("enabled"):
+        print("[avito] выключен в конфиге")
+        return []
     urls = c.get("urls") or []
-    if not urls: return []
+    if not urls:
+        print("[avito] нет URL в конфиге")
+        return []
     from curl_cffi import requests as cq
     now = int(time.time())
 
-    gap = int(c.get("min_gap_min", 45)) * 60
+    gap = int(c.get("min_gap_min", 30)) * 60
     prev = int(state.get("avito_try_ts", 0))
     if now - prev < gap:
         print(f"[avito] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
@@ -227,6 +246,17 @@ def avito(cfg, state):
         print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {how})")
         return out
 
+    # 1. Прямая попытка
+    try:
+        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
+        if r.status_code == 200:
+            out = _avito_parse(r.text, slug, city)
+            if out is not None: return finish(out, "напрямую")
+        print(f"[avito:{city}] напрямую {r.status_code}")
+    except Exception as e:
+        print(f"[avito:{city}] напрямую {type(e).__name__}")
+
+    # 2. Платный прокси (если задан)
     paid = os.environ.get("AVITO_PROXY")
     if paid:
         try:
@@ -238,18 +268,22 @@ def avito(cfg, state):
         except Exception as e:
             print("[avito] платный прокси:", type(e).__name__)
 
-    try:
-        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
-        if r.status_code == 200:
-            out = _avito_parse(r.text, slug, city)
-            if out is not None: return finish(out, "напрямую")
-        print(f"[avito:{city}] напрямую {r.status_code}")
-    except Exception as e:
-        print(f"[avito:{city}] напрямую {type(e).__name__}")
+    # 3. VLESS-туннель
+    if not c.get("vless_enabled"):
+        print("[avito] vless выключен, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+        return []
 
-    if not c.get("vless_enabled"): return []
     nodes = _vless_nodes(c.get("vless_source", ""))
-    if not nodes or not _xray_ready(): return []
+    if not nodes:
+        print("[avito] vless-узлы не получены, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+        return []
+
+    if not _xray_ready():
+        print("[avito] xray недоступен, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+        return []
 
     remembered = state.get("avito_node")
     if remembered:
@@ -261,21 +295,24 @@ def avito(cfg, state):
     for node in nodes[:tries]:
         try:
             with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
-        except Exception:
+        except Exception as e:
+            print("[vless]", node["key"], "запись конфига:", type(e).__name__)
             continue
         proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(3)
+        exit_ip = None
         try:
             try:
                 ip_r = cq.get("https://api.ipify.org?format=json", timeout=8, proxies=proxies)
-                if ip_r.status_code != 200:
-                    print(f"[vless] {node['key']} ipify не отвечает")
+                if ip_r.status_code == 200:
+                    exit_ip = ip_r.json().get("ip")
+                    print(f"[vless] {node['key']} exit {exit_ip}")
+                else:
+                    print(f"[vless] {node['key']} ipify {ip_r.status_code} — пропускаю")
                     continue
-                exit_ip = ip_r.json().get("ip")
-                print(f"[vless] {node['key']} exit {exit_ip}")
             except Exception as e:
-                print(f"[vless] {node['key']} узел не отвечает ({type(e).__name__})")
+                print(f"[vless] {node['key']} узел не отвечает ({type(e).__name__}) — пропускаю")
                 continue
 
             r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25, proxies=proxies)
