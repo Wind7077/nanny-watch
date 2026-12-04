@@ -16,7 +16,7 @@ jobs:
           import requests
           from curl_cffi import requests as cq
 
-          SRC = "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+          SRC = "https://vless.svinakraft.workers.dev/ru.txt"
           AVITO = "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
           MARK = "window.__initialData__ = "
 
