@@ -1,0 +1,62 @@
+name: avito_browser
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - name: browse
+        run: |
+          python - <<'PY'
+          import json, time
+          from playwright.sync_api import sync_playwright
+
+          URL = "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
+          UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(headless=True, args=[
+                  "--disable-blink-features=AutomationControlled",
+                  "--no-sandbox",
+                  "--disable-dev-shm-usage",
+              ])
+              ctx = browser.new_context(user_agent=UA, locale="ru-RU",
+                                        timezone_id="Europe/Moscow",
+                                        viewport={"width": 1920, "height": 1080})
+              ctx.add_init_script("""
+                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                Object.defineProperty(navigator, 'languages', {get: () => ['ru-RU','ru']});
+                Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3]});
+                window.chrome = {runtime: {}};
+              """)
+              page = ctx.new_page()
+              page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+
+              data = None
+              for i in range(12):
+                  print("попытка", i + 1, "| title:", page.title(), "| url:", page.url[:70])
+                  raw = page.evaluate("() => window.__initialData__ || null")
+                  if raw:
+                      data = json.loads(raw) if isinstance(raw, str) else raw
+                      break
+                  time.sleep(5)
+
+              print("cookies:", sorted(c["name"] for c in ctx.cookies()))
+
+              if not data:
+                  print("ИТОГ: данные не получили")
+                  print("текст страницы:", page.inner_text("body")[:400])
+              else:
+                  items = (data.get("search") or {}).get("allItems") or {}
+                  krd = [o.get("value") or {} for o in items.values()
+                         if ((o.get("value") or {}).get("uri_mweb") or "").startswith("/krasnodar/")]
+                  print("ИТОГ: УСПЕХ, объявлений Краснодара:", len(krd))
+                  for v in krd[:5]:
+                      print("   ", v.get("title"), "|", v.get("price"), "|", v.get("location"))
+              browser.close()
+          PY
