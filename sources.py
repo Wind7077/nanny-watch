@@ -106,48 +106,69 @@ def _xray_ready():
         return False
 
 
+def _unbracket(line):
+    if "@[" not in line: return line
+    head, tail = line.split("@[", 1)
+    if "]:" not in tail: return line
+    ip, rest = tail.split("]:", 1)
+    if ip and all(ch.isdigit() or ch == "." for ch in ip):
+        return head + "@" + ip + ":" + rest
+    return line
+
+
 def _vless_nodes(src):
     try:
-        txt = requests.get(src, timeout=25).text
+        txt = requests.get(src, timeout=90).text
     except Exception as e:
         print("[vless] список недоступен:", type(e).__name__); return []
-    pref, rest = [], []
+    pref, rest, bad, total = [], [], 0, 0
+    CAP = 1500
     for line in txt.splitlines():
         line = line.strip()
         if not line.startswith("vless://"): continue
-        u = urlparse(line)
-        q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        label = unquote(u.fragment)
-        sec, net = q.get("security", "none"), q.get("type", "tcp")
-        if net == "raw": net = "tcp"
-        if sec == "reality" and net == "tcp":
-            stream = {"network": "tcp", "security": "reality", "realitySettings": {
-                "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
-                "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
-                "spiderX": q.get("spx", "/")}}
-        elif sec == "tls" and net == "ws":
-            stream = {"network": "ws", "security": "tls",
-                      "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
-                                      "fingerprint": q.get("fp", "chrome")},
-                      "wsSettings": {"path": q.get("path", "/"),
-                                     "host": q.get("host", q.get("sni", ""))}}
-        else:
+        total += 1
+        if len(pref) >= CAP and len(rest) >= CAP: break
+        try:
+            u = urlparse(_unbracket(line))
+            host = u.hostname
+            if not host: continue
+            port = u.port or 443
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            label = unquote(u.fragment)
+            sec, net = q.get("security", "none"), q.get("type", "tcp")
+            if net == "raw": net = "tcp"
+            if sec == "reality" and net == "tcp":
+                stream = {"network": "tcp", "security": "reality", "realitySettings": {
+                    "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
+                    "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
+                    "spiderX": q.get("spx", "/")}}
+            elif sec == "tls" and net == "ws":
+                stream = {"network": "ws", "security": "tls",
+                          "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
+                                          "fingerprint": q.get("fp", "chrome")},
+                          "wsSettings": {"path": q.get("path", "/"),
+                                         "host": q.get("host", q.get("sni", ""))}}
+            else:
+                continue
+            conf = {"log": {"loglevel": "warning"},
+                    "inbounds": [{"listen": "127.0.0.1", "port": 10808,
+                                  "protocol": "socks", "settings": {"udp": False}}],
+                    "outbounds": [{"protocol": "vless",
+                        "settings": {"vnext": [{"address": host, "port": port,
+                            "users": [{"id": unquote(u.username or ""), "encryption": "none",
+                                       "flow": q.get("flow", "")}]}]},
+                        "streamSettings": stream}]}
+            node = {"key": str(host) + ":" + str(port), "label": label[:36], "conf": conf}
+            low = label.lower()
+            hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("обход" in low) \
+                   or ("россия" in low) or ("бел" in low)
+            if hint and len(pref) < CAP: pref.append(node)
+            elif not hint and len(rest) < CAP: rest.append(node)
+        except Exception:
+            bad += 1
             continue
-        conf = {"log": {"loglevel": "warning"},
-                "inbounds": [{"listen": "127.0.0.1", "port": 10808,
-                              "protocol": "socks", "settings": {"udp": False}}],
-                "outbounds": [{"protocol": "vless",
-                    "settings": {"vnext": [{"address": u.hostname, "port": u.port or 443,
-                        "users": [{"id": unquote(u.username or ""), "encryption": "none",
-                                   "flow": q.get("flow", "")}]}]},
-                    "streamSettings": stream}]}
-        node = {"key": str(u.hostname) + ":" + str(u.port or 443),
-                "label": label[:36], "conf": conf}
-        hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("обход" in label.lower()) \
-               or ("россия" in label.lower()) or ("бел" in label.lower())
-        (pref if hint else rest).append(node)
     nodes = pref + rest
-    print(f"[vless] узлов пригодных: {len(nodes)} (из них приоритетных {len(pref)})")
+    print(f"[vless] vless-строк {total}, кривых {bad}, пригодных {len(nodes)} (приоритетных {len(pref)})")
     return nodes
 
 
@@ -236,7 +257,10 @@ def avito(cfg, state):
     px = "socks5://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
     for node in nodes[:int(c.get("vless_tries", 6))]:
-        with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
+        try:
+            with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
+        except Exception:
+            continue
         proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(3)
