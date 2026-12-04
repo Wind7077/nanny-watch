@@ -199,7 +199,7 @@ def _avito_parse(html, slug, city):
     return out
 
 
-# ── Авито: напрямую, затем через свой VLESS-туннель ─────────────────────
+# ── Авито: напрямую, затем через VLESS-туннель (как в рабочем тесте) ────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
@@ -208,7 +208,7 @@ def avito(cfg, state):
     from curl_cffi import requests as cq
     now = int(time.time())
 
-    gap = int(c.get("min_gap_min", 30)) * 60
+    gap = int(c.get("min_gap_min", 45)) * 60
     prev = int(state.get("avito_try_ts", 0))
     if now - prev < gap:
         print(f"[avito] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
@@ -250,13 +250,15 @@ def avito(cfg, state):
     if not c.get("vless_enabled"): return []
     nodes = _vless_nodes(c.get("vless_source", ""))
     if not nodes or not _xray_ready(): return []
+
     remembered = state.get("avito_node")
     if remembered:
         nodes.sort(key=lambda x: 0 if x["key"] == remembered else 1)
 
     px = "socks5://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
-    for node in nodes[:int(c.get("vless_tries", 6))]:
+    tries = int(c.get("vless_tries", 8))
+    for node in nodes[:tries]:
         try:
             with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
         except Exception:
@@ -265,17 +267,28 @@ def avito(cfg, state):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(3)
         try:
+            try:
+                ip_r = cq.get("https://api.ipify.org?format=json", timeout=8, proxies=proxies)
+                if ip_r.status_code != 200:
+                    print(f"[vless] {node['key']} ipify не отвечает")
+                    continue
+                exit_ip = ip_r.json().get("ip")
+                print(f"[vless] {node['key']} exit {exit_ip}")
+            except Exception as e:
+                print(f"[vless] {node['key']} узел не отвечает ({type(e).__name__})")
+                continue
+
             r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25, proxies=proxies)
             if r.status_code == 200:
                 out = _avito_parse(r.text, slug, city)
                 if out is not None:
                     state["avito_node"] = node["key"]
-                    return finish(out, "туннель " + node["key"])
-                print("[vless]", node["key"], "200, но данные не разобрались")
+                    return finish(out, f"туннель {node['key']} exit {exit_ip}")
+                print(f"[vless] {node['key']} 200, но данные не разобрались")
             else:
-                print("[vless]", node["key"], r.status_code)
+                print(f"[vless] {node['key']} -> Авито {r.status_code}")
         except Exception as e:
-            print("[vless]", node["key"], type(e).__name__)
+            print(f"[vless] {node['key']} {type(e).__name__}")
         finally:
             proc.terminate()
             try: proc.wait(timeout=5)
