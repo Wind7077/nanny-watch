@@ -1,4 +1,4 @@
-import os, re, json, time, random, hashlib, imaplib, email
+import os, re, io, json, time, zipfile, hashlib, imaplib, email, subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -14,14 +14,10 @@ BROWSER = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 AVITO_IMP = "safari180_ios"
+XRAY_URL = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
           "sochi": "Сочи", "ekaterinburg": "Екатеринбург", "novosibirsk": "Новосибирск",
           "rostov-na-donu": "Ростов-на-Дону", "kazan": "Казань"}
-PROXY_TXT = [
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/RU/data.txt",
-    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/RU/data.txt",
-]
-PROXY_JSON = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
 
 
 def strip(s):
@@ -96,39 +92,63 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── Свежие российские прокси из публичных списков ───────────────────────
-def _ru_proxies(state):
-    now = int(time.time())
-    cache = state.get("proxy_cache") or {}
-    if now - int(cache.get("ts", 0)) < 1800 and cache.get("list"):
-        return cache["list"]
-    found = []
-    for u in PROXY_TXT:
-        try:
-            r = requests.get(u, timeout=15)
-            if r.status_code != 200: continue
-            for line in r.text.splitlines():
-                m = re.match("(socks5|socks4|https|http)://([0-9.]+:[0-9]+)", line.strip())
-                if m: found.append(m.group(1) + "://" + m.group(2))
-        except Exception as e:
-            print("[proxy] список недоступен:", type(e).__name__)
+# ── VLESS-туннель через xray ────────────────────────────────────────────
+def _xray_ready():
+    if os.path.exists("xr/xray"): return True
     try:
-        r = requests.get(PROXY_JSON, timeout=20)
-        if r.status_code == 200:
-            for p in r.json():
-                geo = ((p.get("geolocation") or {}).get("country") or {}).get("iso_code")
-                if geo != "RU" or p.get("protocol") != "http": continue
-                hp = str(p.get("host")) + ":" + str(p.get("port"))
-                if p.get("username"):
-                    hp = str(p["username"]) + ":" + str(p.get("password") or "") + "@" + hp
-                found.append("http://" + hp)
+        z = requests.get(XRAY_URL, timeout=90)
+        zipfile.ZipFile(io.BytesIO(z.content)).extractall("xr")
+        os.chmod("xr/xray", 0o755)
+        print("[vless] xray скачан")
+        return True
     except Exception as e:
-        print("[proxy] json недоступен:", type(e).__name__)
-    found = list(dict.fromkeys(found))
-    random.shuffle(found)
-    state["proxy_cache"] = {"ts": now, "list": found[:120]}
-    print(f"[proxy] свежих RU-прокси в списке: {len(found)}")
-    return state["proxy_cache"]["list"]
+        print("[vless] xray не скачался:", type(e).__name__)
+        return False
+
+
+def _vless_nodes(src):
+    try:
+        txt = requests.get(src, timeout=25).text
+    except Exception as e:
+        print("[vless] список недоступен:", type(e).__name__); return []
+    pref, rest = [], []
+    for line in txt.splitlines():
+        line = line.strip()
+        if not line.startswith("vless://"): continue
+        u = urlparse(line)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        label = unquote(u.fragment)
+        sec, net = q.get("security", "none"), q.get("type", "tcp")
+        if net == "raw": net = "tcp"
+        if sec == "reality" and net == "tcp":
+            stream = {"network": "tcp", "security": "reality", "realitySettings": {
+                "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
+                "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
+                "spiderX": q.get("spx", "/")}}
+        elif sec == "tls" and net == "ws":
+            stream = {"network": "ws", "security": "tls",
+                      "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
+                                      "fingerprint": q.get("fp", "chrome")},
+                      "wsSettings": {"path": q.get("path", "/"),
+                                     "host": q.get("host", q.get("sni", ""))}}
+        else:
+            continue
+        conf = {"log": {"loglevel": "warning"},
+                "inbounds": [{"listen": "127.0.0.1", "port": 10808,
+                              "protocol": "socks", "settings": {"udp": False}}],
+                "outbounds": [{"protocol": "vless",
+                    "settings": {"vnext": [{"address": u.hostname, "port": u.port or 443,
+                        "users": [{"id": unquote(u.username or ""), "encryption": "none",
+                                   "flow": q.get("flow", "")}]}]},
+                    "streamSettings": stream}]}
+        node = {"key": str(u.hostname) + ":" + str(u.port or 443),
+                "label": label[:36], "conf": conf}
+        hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("обход" in label.lower()) \
+               or ("россия" in label.lower()) or ("бел" in label.lower())
+        (pref if hint else rest).append(node)
+    nodes = pref + rest
+    print(f"[vless] узлов пригодных: {len(nodes)} (из них приоритетных {len(pref)})")
+    return nodes
 
 
 def _avito_parse(html, slug, city):
@@ -158,7 +178,7 @@ def _avito_parse(html, slug, city):
     return out
 
 
-# ── Авито: напрямую, потом через свежие RU-прокси ───────────────────────
+# ── Авито: напрямую, затем через свой VLESS-туннель ─────────────────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"): return []
@@ -179,44 +199,68 @@ def avito(cfg, state):
     slug = url.split("avito.ru/")[-1].split("/")[0].split("?")[0]
     city = CITIES.get(slug, slug)
 
-    paid = os.environ.get("AVITO_PROXY")
-    good = state.get("avito_good_proxy") or {}
-    candidates = []
-    if paid:
-        candidates.append(("платный", paid))
-    if good.get("url") and now - int(good.get("ts", 0)) < 21600:
-        candidates.append(("прошлый рабочий", good["url"]))
-    candidates.append(("напрямую", None))
-    if c.get("try_free_proxy"):
-        for px in _ru_proxies(state)[:int(c.get("proxy_tries", 6))]:
-            candidates.append(("free", px))
+    def finish(out, how):
+        state["avito_rot"] = (n + 1) % len(urls)
+        state["avito_ok_ts"] = now
+        state["avito_fail"] = 0
+        print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {how})")
+        return out
 
-    for label, px in candidates:
-        proxies = {"http": px, "https": px} if px else None
+    paid = os.environ.get("AVITO_PROXY")
+    if paid:
         try:
-            s = cq.Session(impersonate=AVITO_IMP)
-            r = s.get(url, timeout=(8 if px else 40), proxies=proxies)
-            if r.status_code != 200:
-                print(f"[avito:{city}] {label}: {r.status_code}")
-                continue
-            out = _avito_parse(r.text, slug, city)
-            if out is None:
-                print(f"[avito:{city}] {label}: 200, но данные не разобрались")
-                continue
-            state["avito_rot"] = (n + 1) % len(urls)
-            state["avito_ok_ts"] = now
-            state["avito_fail"] = 0
-            if px and px != paid:
-                state["avito_good_proxy"] = {"url": px, "ts": now}
-            print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {label})")
-            return out
+            r = cq.Session(impersonate=AVITO_IMP).get(
+                url, timeout=30, proxies={"http": paid, "https": paid})
+            if r.status_code == 200:
+                out = _avito_parse(r.text, slug, city)
+                if out is not None: return finish(out, "платный прокси")
         except Exception as e:
-            print(f"[avito:{city}] {label}: {type(e).__name__}")
+            print("[avito] платный прокси:", type(e).__name__)
+
+    try:
+        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
+        if r.status_code == 200:
+            out = _avito_parse(r.text, slug, city)
+            if out is not None: return finish(out, "напрямую")
+        print(f"[avito:{city}] напрямую {r.status_code}")
+    except Exception as e:
+        print(f"[avito:{city}] напрямую {type(e).__name__}")
+
+    if not c.get("vless_enabled"): return []
+    nodes = _vless_nodes(c.get("vless_source", ""))
+    if not nodes or not _xray_ready(): return []
+    remembered = state.get("avito_node")
+    if remembered:
+        nodes.sort(key=lambda x: 0 if x["key"] == remembered else 1)
+
+    px = "socks5://127.0.0.1:10808"
+    proxies = {"http": px, "https": px}
+    for node in nodes[:int(c.get("vless_tries", 6))]:
+        with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
+        proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3)
+        try:
+            r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25, proxies=proxies)
+            if r.status_code == 200:
+                out = _avito_parse(r.text, slug, city)
+                if out is not None:
+                    state["avito_node"] = node["key"]
+                    return finish(out, "туннель " + node["key"])
+                print("[vless]", node["key"], "200, но данные не разобрались")
+            else:
+                print("[vless]", node["key"], r.status_code)
+        except Exception as e:
+            print("[vless]", node["key"], type(e).__name__)
+        finally:
+            proc.terminate()
+            try: proc.wait(timeout=5)
+            except Exception: proc.kill()
         time.sleep(1)
 
     state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
     print(f"[avito] заход {n + 1}/{len(urls)} не удался, повторим на следующем интервале")
-    return out if False else []
+    return []
 
 
 # ── Telegram-чаты через Telethon ────────────────────────────────────────
