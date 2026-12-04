@@ -105,9 +105,14 @@ def tg_send(text, url=None):
 
 
 def save(state, now):
-    state["seen"] = {k: v for k, v in state.get("seen", {}).items() if v > now - 45 * 86400}
-    if len(state["seen"]) > 20000:
-        state["seen"] = dict(sorted(state["seen"].items(), key=lambda kv: -kv[1])[:20000])
+    seen = state.setdefault("seen", {})
+    for k in list(seen):
+        if seen[k] <= now - 45 * 86400:
+            del seen[k]
+    if len(seen) > 20000:
+        keep = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:20000])
+        seen.clear()
+        seen.update(keep)
     state["updated"] = datetime.now(TZ).isoformat(timespec="seconds")
     try:
         STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -210,6 +215,7 @@ def main():
 
         left = len(fresh) - sent
         print(f"отправлено {sent}, на следующий прогон отложено {left}")
+        print(f"[state] записей в памяти: {len(seen)}")
 
         sig = hashlib.sha1("|".join(errors).encode()).hexdigest() if errors else ""
         if errors and state.get("err_sig") != sig:
