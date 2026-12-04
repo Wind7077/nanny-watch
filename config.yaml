@@ -15,7 +15,7 @@ boost:
   districts: ["ккб", "гмр", "юмр", "цмр", "чмр", "кмр", "смр", "пмр", "ипподром",
               "горгаз", "красная площадь", "немецкая деревня", "сады калинина",
               "старый центр", "российская", "аврора", "фмр", "фестивальн",
-              "юбилейн", "прикубанск", "карасунск", "западн"]
+              "юбилейн", "прикубанск", "карасунск", "западн", "елизаветинск"]
   plus: ["краснодар", "от частного лица", "частное лицо", "семья", "без проживания",
          "будни", "неполный день", "садик", "дошкольн"]
   minus: ["агентств", "от рекрутера", "ночные смены"]
@@ -36,7 +36,9 @@ sources:
   avito:
     enabled: true
     min_gap_min: 30
-    try_free_proxy: false
+    vless_enabled: true
+    vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy-all.txt"
+    vless_tries: 6
     urls:
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
       - "https://www.avito.ru/moskva/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
