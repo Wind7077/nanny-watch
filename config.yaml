@@ -1,12 +1,12 @@
 filters:
-  version: 2
+  version: 3
   include_any: ["нян", "бебиситтер", "бебиситер", "baby-sitter", "гувернантк",
                 "гувернер", "присмотр за ребен", "забрать из садик", "забирать из садик",
                 "отвести в садик", "из садика", "сопровождающ", "сопровождение ребен",
                 "автоняня", "помощница по дому", "помощница по хозяйству"]
   exclude_any: ["ищу работу", "предлагаю услуги", "услуги няни", "резюме",
                 "сиделка", "для пожил", "лежач", "выгул собак", "передержка",
-                "пансионат", "вахтой", "сочи", "анапа", "новороссийск", "армавир",
+                "пансионат", "сочи", "анапа", "новороссийск", "армавир",
                 "ростов-на-дону"]
   exclude_agency: false
   max_age_days: 21
@@ -35,6 +35,9 @@ sources:
 
   avito:
     enabled: true
+    min_gap_min: 30
+    try_free_proxy: true
+    proxy_tries: 6
     urls:
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
       - "https://www.avito.ru/moskva/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
@@ -54,9 +57,9 @@ sources:
 
   imap:
     enabled: false
-    host: imap.mail.ru
+    host: imap.yandex.ru
     mailbox: INBOX
-    senders: ["avito.ru", "pomogatel.ru", "youla.ru"]
+    senders: ["avito.ru", "pomogatel.ru", "youla.ru", "hh.ru"]
 
   hh:
     enabled: false
