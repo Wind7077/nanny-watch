@@ -180,38 +180,32 @@ def main():
             print("[не по теме] заголовки отсеянных:")
             for d in dropped[:12]: print("   ", d)
 
-        q = cfg["notify"].get("quiet_hours")
-        h = datetime.now(TZ).hour
-        quiet = bool(q) and (h >= q[0] or h < q[1])
         limit = cfg["notify"].get("max_per_run", 15)
         batch = 15
         sent = 0
 
-        if quiet:
-            print(f"тихие часы: отложено {len(fresh)}")
-        else:
-            for i in fresh[:limit]:
-                if tg_send(card(i), i["url"]):
+        for i in fresh[:limit]:
+            if tg_send(card(i), i["url"]):
+                seen[key(i)] = now
+                if fp(i): seen[fp(i)] = now
+                sent += 1
+                save(state, now)
+            else:
+                print("[tg] отправка не удалась — останавливаюсь, остаток уйдёт в следующий прогон")
+                break
+            time.sleep(1.5)
+
+        rest = fresh[sent:]
+        if rest and sent:
+            chunk = rest[:batch]
+            body = f"📦 Ещё {len(rest)} (в списке {len(chunk)}):\n" + "\n".join(
+                f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in chunk)
+            if tg_send(body):
+                for i in chunk:
                     seen[key(i)] = now
                     if fp(i): seen[fp(i)] = now
-                    sent += 1
-                    save(state, now)
-                else:
-                    print("[tg] отправка не удалась — останавливаюсь, остаток уйдёт в следующий прогон")
-                    break
-                time.sleep(1.5)
-
-            rest = fresh[sent:]
-            if rest and sent:
-                chunk = rest[:batch]
-                body = f"📦 Ещё {len(rest)} (в списке {len(chunk)}):\n" + "\n".join(
-                    f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in chunk)
-                if tg_send(body):
-                    for i in chunk:
-                        seen[key(i)] = now
-                        if fp(i): seen[fp(i)] = now
-                    sent += len(chunk)
-                    save(state, now)
+                sent += len(chunk)
+                save(state, now)
 
         left = len(fresh) - sent
         print(f"отправлено {sent}, на следующий прогон отложено {left}")
