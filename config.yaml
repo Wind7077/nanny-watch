@@ -36,8 +36,7 @@ sources:
   avito:
     enabled: true
     min_gap_min: 30
-    try_free_proxy: true
-    proxy_tries: 6
+    try_free_proxy: false
     urls:
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
       - "https://www.avito.ru/moskva/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
