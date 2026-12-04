@@ -1,4 +1,4 @@
-name: avito_browser
+name: avito_vless
 on: workflow_dispatch
 jobs:
   test:
@@ -7,56 +7,92 @@ jobs:
     steps:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install playwright
-      - run: playwright install --with-deps chromium
-      - name: browse
+      - run: pip install requests curl_cffi
+      - name: test
         run: |
           python - <<'PY'
-          import json, time
-          from playwright.sync_api import sync_playwright
+          import json, os, io, time, zipfile, subprocess
+          from urllib.parse import urlparse, parse_qs, unquote
+          import requests
+          from curl_cffi import requests as cq
 
-          URL = "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
-          UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+          SRC = "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+          AVITO = "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
+          MARK = "window.__initialData__ = "
 
-          with sync_playwright() as pw:
-              browser = pw.chromium.launch(headless=True, args=[
-                  "--disable-blink-features=AutomationControlled",
-                  "--no-sandbox",
-                  "--disable-dev-shm-usage",
-              ])
-              ctx = browser.new_context(user_agent=UA, locale="ru-RU",
-                                        timezone_id="Europe/Moscow",
-                                        viewport={"width": 1920, "height": 1080})
-              ctx.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'languages', {get: () => ['ru-RU','ru']});
-                Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3]});
-                window.chrome = {runtime: {}};
-              """)
-              page = ctx.new_page()
-              page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-
-              data = None
-              for i in range(12):
-                  print("попытка", i + 1, "| title:", page.title(), "| url:", page.url[:70])
-                  raw = page.evaluate("() => window.__initialData__ || null")
-                  if raw:
-                      data = json.loads(raw) if isinstance(raw, str) else raw
-                      break
-                  time.sleep(5)
-
-              print("cookies:", sorted(c["name"] for c in ctx.cookies()))
-
-              if not data:
-                  print("ИТОГ: данные не получили")
-                  print("текст страницы:", page.inner_text("body")[:400])
+          txt = requests.get(SRC, timeout=25).text
+          cands = []
+          for line in txt.splitlines():
+              line = line.strip()
+              if not line.startswith("vless://"): continue
+              u = urlparse(line)
+              q = {k: v[0] for k, v in parse_qs(u.query).items()}
+              label = unquote(u.fragment)
+              sec, net = q.get("security", "none"), q.get("type", "tcp")
+              if net == "raw": net = "tcp"
+              hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("Россия" in label) or ("RU" in label.upper())
+              if not hint: continue
+              if sec == "reality" and net == "tcp":
+                  stream = {"network": "tcp", "security": "reality", "realitySettings": {
+                      "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
+                      "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
+                      "spiderX": q.get("spx", "/")}}
+              elif sec == "tls" and net == "ws":
+                  stream = {"network": "ws", "security": "tls",
+                            "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
+                                            "fingerprint": q.get("fp", "chrome")},
+                            "wsSettings": {"path": q.get("path", "/"),
+                                           "host": q.get("host", q.get("sni", ""))}}
               else:
-                  items = (data.get("search") or {}).get("allItems") or {}
-                  krd = [o.get("value") or {} for o in items.values()
-                         if ((o.get("value") or {}).get("uri_mweb") or "").startswith("/krasnodar/")]
-                  print("ИТОГ: УСПЕХ, объявлений Краснодара:", len(krd))
-                  for v in krd[:5]:
-                      print("   ", v.get("title"), "|", v.get("price"), "|", v.get("location"))
-              browser.close()
+                  continue
+              cfg = {"log": {"loglevel": "warning"},
+                     "inbounds": [{"listen": "127.0.0.1", "port": 10808,
+                                   "protocol": "socks", "settings": {"udp": False}}],
+                     "outbounds": [{"protocol": "vless",
+                         "settings": {"vnext": [{"address": u.hostname, "port": u.port or 443,
+                             "users": [{"id": unquote(u.username or ""), "encryption": "none",
+                                        "flow": q.get("flow", "")}]}]},
+                         "streamSettings": stream}]}
+              cands.append((label[:38], u.hostname, cfg))
+          print("RU-кандидатов:", len(cands))
+
+          z = requests.get("https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip", timeout=90)
+          zipfile.ZipFile(io.BytesIO(z.content)).extractall("xr")
+          os.chmod("xr/xray", 0o755)
+          print("xray готов")
+
+          px = "socks5://127.0.0.1:10808"
+          proxies = {"http": px, "https": px}
+          ok = False
+          for label, host, cfg in cands[:8]:
+              with open("xr/c.json", "w") as f: json.dump(cfg, f)
+              p = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              time.sleep(3)
+              try:
+                  ip = cq.get("https://api.ipify.org?format=json", timeout=10, proxies=proxies).json().get("ip")
+                  print(label, "|", host, "| exit", ip)
+                  r = cq.Session(impersonate="safari180_ios").get(AVITO, timeout=25, proxies=proxies)
+                  print("    Авито:", r.status_code)
+                  if r.status_code == 200:
+                      k = r.text.find(MARK)
+                      if k >= 0:
+                          raw, _ = json.JSONDecoder().raw_decode(r.text, k + len(MARK))
+                          d = json.loads(raw)
+                          items = (d.get("search") or {}).get("allItems") or {}
+                          krd = [o.get("value") or {} for o in items.values()
+                                 if ((o.get("value") or {}).get("uri_mweb") or "").startswith("/krasnodar/")]
+                          print("    УСПЕХ:", len(krd), "объявлений Краснодара")
+                          for v in krd[:3]:
+                              print("      ", v.get("title"), "|", v.get("price"))
+                          ok = True
+              except Exception as e:
+                  print(label, "|", host, "->", type(e).__name__)
+              finally:
+                  p.terminate()
+                  try: p.wait(timeout=5)
+                  except Exception: p.kill()
+              if ok: break
+              time.sleep(1)
+          print("ИТОГ:", "нашли рабочий узел" if ok else "ни один узел не прошёл")
           PY
