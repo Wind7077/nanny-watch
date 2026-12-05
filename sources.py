@@ -8,7 +8,12 @@ import requests
 from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "nanny-watch/1.0 (personal job alerts)"}
-
+BROWSER = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+}
 AVITO_IMP = "safari180_ios"
 XRAY_URL = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
@@ -548,27 +553,68 @@ def _hh_ts(v):
     return _ts(t)
 
 
-def _hh_parse_state(page):
+_HH_SRC = ""
+
+
+def _hh_state(page):
     m = HH_STATE_RE.search(page)
     if not m: return None
     try:
-        data = json.loads(_html.unescape(m.group(1)))
+        return json.loads(_html.unescape(m.group(1)))
     except Exception:
         return None
-    vac = (data.get("vacancySearchResult") or {}).get("vacancies") or _find_vacancies(data)
+
+
+def _hh_parse_state(page):
+    global _HH_SRC
+    data = _hh_state(page)
+    if data is None: return None
+    vac = (data.get("vacancySearchResult") or {}).get("vacancies")
+    _HH_SRC = "vsr"
+    if not vac:
+        vac = _find_vacancies(data)
+        _HH_SRC = "find"
     if vac is None: return None
     out = []
     for v in vac:
         vid = v.get("vacancyId") or v.get("id")
         if not vid: continue
         link = ((v.get("links") or {}).get("desktop")) or f"https://hh.ru/vacancy/{vid}"
-        sn = v.get("snippet") or {}
-        text = " ".join(str(x) for x in (sn.get("req"), sn.get("resp"), sn.get("requirement"),
-                                         sn.get("responsibility"), v.get("workSchedule") or "") if x)
-        out.append(_item("hh", vid, v.get("name", ""), link, text, _hh_comp(v.get("compensation")),
+        sn = v.get("snippet")
+        parts = [x for x in (sn.values() if isinstance(sn, dict) else []) if isinstance(x, str) and x]
+        for k in ("description", "shortDescription", "workSchedule"):
+            if isinstance(v.get(k), str) and v.get(k): parts.append(v[k])
+        out.append(_item("hh", vid, v.get("name", ""), link, " ".join(parts), _hh_comp(v.get("compensation")),
                          (v.get("company") or {}).get("name", ""),
                          (v.get("area") or {}).get("name", ""), _hh_ts(v)))
     return out
+
+
+def _find_str(obj, key, minlen=40, depth=0):
+    if depth > 8: return None
+    if isinstance(obj, dict):
+        v = obj.get(key)
+        if isinstance(v, str) and len(v) >= minlen: return v
+        for x in obj.values():
+            r = _find_str(x, key, minlen, depth + 1)
+            if r: return r
+    elif isinstance(obj, list):
+        for x in obj[:50]:
+            r = _find_str(x, key, minlen, depth + 1)
+            if r: return r
+    return None
+
+
+def _hh_description(vid):
+    """Описание со страницы вакансии: JSON-состояние, запасной вариант — вёрстка."""
+    r = _hh_get(f"https://hh.ru/vacancy/{vid}", None, 25)
+    if r.status_code != 200: return None
+    data = _hh_state(r.text)
+    d = _find_str(data, "description") if data else None
+    if d:
+        return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", d))).strip()
+    e = BeautifulSoup(r.text, "html.parser").select_one('[data-qa="vacancy-description"]')
+    return e.get_text(" ", strip=True) if e else None
 
 
 def _hh_parse_cards(page):
@@ -627,6 +673,36 @@ def _hh_try(url, label, proxies=None):
     return out
 
 
+def _hh_fill_text(items, cfg, state, limit=12):
+    """Описание тянем только для ещё не отправленных вакансий, подходящих по теме."""
+    seen = state.get("seen") or {}
+    inc = [k.lower().replace("ё", "е") for k in (cfg.get("filters") or {}).get("include_any", [])]
+    todo, ids = [], set()
+    for i in items:
+        if i["text"] or i["id"] in ids or f'hh:{i["id"]}' in seen: continue
+        t = i["title"].lower().replace("ё", "е")
+        if inc and not any(k in t for k in inc): continue
+        ids.add(i["id"]); todo.append(i)
+    got = fail = 0
+    for i in todo[:limit]:
+        try:
+            d = _hh_description(i["id"])
+        except Exception as e:
+            print(f"[hh] описание {i['id']}: {type(e).__name__}: {str(e)[:80]}")
+            fail += 1
+            if fail >= 2: break
+            continue
+        if d:
+            for j in items:
+                if j["id"] == i["id"]: j["text"] = d[:600]
+            got += 1
+        else:
+            fail += 1
+            if fail >= 2: break
+        time.sleep(1)
+    if todo: print(f"[hh] описаний: {got} из {min(len(todo), limit)}")
+
+
 def hh(cfg, state):
     c = cfg["sources"].get("hh") or {}
     if not c.get("enabled"):
@@ -659,9 +735,11 @@ def hh(cfg, state):
         if items is None:
             pending.append(q)
         else:
-            print(f"[hh] {q}: {len(items)} вакансий напрямую")
+            print(f"[hh] {q}: {len(items)} вакансий напрямую [{_HH_SRC or 'cards'}]")
             out += items
         time.sleep(1)
+
+    _hh_fill_text(out, cfg, state)
 
     if not pending or not c.get("vless_enabled"):
         if pending: print(f"[hh] не удалось получить: {', '.join(pending)}")
