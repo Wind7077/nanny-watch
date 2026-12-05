@@ -35,7 +35,7 @@ sources:
 
   avito:
     enabled: true
-    min_gap_min: 30
+    min_gap_min: 1
     vless_enabled: true
     vless_source: "https://vless.svinakraft.workers.dev/ru.txt"
     vless_tries: 25
