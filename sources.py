@@ -246,7 +246,6 @@ def avito(cfg, state):
         print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {how})")
         return out
 
-    # 1. Cookies из браузера
     cookies = os.environ.get("AVITO_COOKIES")
     if cookies:
         try:
@@ -260,7 +259,6 @@ def avito(cfg, state):
         except Exception as e:
             print(f"[avito:{city}] cookies {type(e).__name__}")
 
-    # 2. Платный прокси (если задан)
     paid = os.environ.get("AVITO_PROXY")
     if paid:
         try:
@@ -273,7 +271,6 @@ def avito(cfg, state):
         except Exception as e:
             print(f"[avito:{city}] платный прокси {type(e).__name__}")
 
-    # 3. Прямая попытка
     try:
         r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
         if r.status_code == 200:
@@ -283,7 +280,6 @@ def avito(cfg, state):
     except Exception as e:
         print(f"[avito:{city}] напрямую {type(e).__name__}")
 
-    # 4. VLESS-туннель
     if not c.get("vless_enabled"):
         print("[avito] vless выключен, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
@@ -506,30 +502,97 @@ def inbox(cfg, state):
             for d in data]
 
 
-# ── hh.ru (с GitHub отдаёт 403, выключен) ───────────────────────────────
+# ── hh.ru через VLESS-туннель ──────────────────────────────────────────
 def hh(cfg, state):
     c = cfg["sources"].get("hh") or {}
-    if not c.get("enabled"): return []
-    s = requests.Session(); s.headers.update(UA)
-    aid = state.get("hh_area")
-    if not aid:
-        j = s.get("https://api.hh.ru/suggests/areas",
-                  params={"text": c.get("area", "Краснодар")}, timeout=20).json()
-        aid = j["items"][0]["id"]; state["hh_area"] = aid
+    if not c.get("enabled"):
+        print("[hh] выключен в конфиге")
+        return []
+    
+    queries = c.get("queries") or []
+    if not queries:
+        print("[hh] нет запросов в конфиге")
+        return []
+    
+    now = int(time.time())
+    gap = int(c.get("min_gap_min", 60)) * 60
+    prev = int(state.get("hh_try_ts", 0))
+    if now - prev < gap:
+        print(f"[hh] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
+        return []
+    state["hh_try_ts"] = now
+    
+    area = state.get("hh_area")
+    if not area:
+        try:
+            j = requests.get("https://api.hh.ru/suggests/areas",
+                           params={"text": c.get("area", "Краснодар")}, timeout=20).json()
+            area = j["items"][0]["id"]
+            state["hh_area"] = area
+            print(f"[hh] area id: {area}")
+        except Exception as e:
+            print(f"[hh] не получил area: {type(e).__name__}")
+            return []
+    
     out = []
-    for q in c["queries"]:
-        r = s.get("https://api.hh.ru/vacancies", timeout=30, params={
-            "text": q, "area": aid, "search_field": "name",
-            "period": c.get("days", 3), "per_page": 50, "order_by": "publication_time"})
+    for q in queries:
+        url = f"https://api.hh.ru/vacancies?text={q}&area={area}&search_field=name&period={c.get('days', 3)}&per_page=50&order_by=publication_time"
+        r = requests.get(url, timeout=30, headers=UA)
         if r.status_code != 200:
-            print(f"[hh] {r.status_code}"); continue
-        for v in r.json().get("items", []):
-            sn = v.get("snippet") or {}
-            out.append(_item("hh", v["id"], v["name"], v["alternate_url"],
-                             f'{sn.get("requirement","")} {sn.get("responsibility","")}',
-                             _salary(v.get("salary")),
-                             (v.get("employer") or {}).get("name", ""),
-                             (v.get("area") or {}).get("name", ""),
-                             _ts(v.get("published_at"))))
+            print(f"[hh] {q}: {r.status_code} напрямую")
+            if c.get("vless_enabled"):
+                nodes = _vless_nodes(c.get("vless_source", ""))
+                if nodes and _xray_ready():
+                    remembered = state.get("hh_node")
+                    if remembered:
+                        nodes.sort(key=lambda x: 0 if x["key"] == remembered else 1)
+                    px = "socks5://127.0.0.1:10808"
+                    proxies = {"http": px, "https": px}
+                    tries = int(c.get("vless_tries", 5))
+                    for node in nodes[:tries]:
+                        try:
+                            with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
+                            proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            time.sleep(3)
+                            try:
+                                r2 = requests.get(url, timeout=25, headers=UA, proxies=proxies)
+                                if r2.status_code == 200:
+                                    data = r2.json()
+                                    items = data.get("items", [])
+                                    print(f"[hh] {q}: {len(items)} вакансий через прокси {node['key']}")
+                                    state["hh_node"] = node["key"]
+                                    for v in items:
+                                        sn = v.get("snippet") or {}
+                                        out.append(_item("hh", v["id"], v["name"], v["alternate_url"],
+                                                        f'{sn.get("requirement","")} {sn.get("responsibility","")}',
+                                                        _salary(v.get("salary")),
+                                                        (v.get("employer") or {}).get("name", ""),
+                                                        (v.get("area") or {}).get("name", ""),
+                                                        _ts(v.get("published_at"))))
+                                    break
+                                else:
+                                    print(f"[hh] {q}: {r2.status_code} через прокси")
+                            except Exception as e:
+                                print(f"[hh] прокси {node['key']}: {type(e).__name__}")
+                            finally:
+                                proc.terminate()
+                                try: proc.wait(timeout=5)
+                                except Exception: proc.kill()
+                        except Exception:
+                            continue
+                    continue
+        else:
+            data = r.json()
+            items = data.get("items", [])
+            print(f"[hh] {q}: {len(items)} вакансий напрямую")
+            for v in items:
+                sn = v.get("snippet") or {}
+                out.append(_item("hh", v["id"], v["name"], v["alternate_url"],
+                                f'{sn.get("requirement","")} {sn.get("responsibility","")}',
+                                _salary(v.get("salary")),
+                                (v.get("employer") or {}).get("name", ""),
+                                (v.get("area") or {}).get("name", ""),
+                                _ts(v.get("published_at"))))
         time.sleep(0.5)
     return out
