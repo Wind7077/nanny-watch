@@ -1,4 +1,5 @@
 import os, re, io, json, time, socket, zipfile, hashlib, imaplib, email, subprocess
+import html as _html
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -7,15 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "nanny-watch/1.0 (personal job alerts)"}
-# hh.ru требует User-Agent формата "AppName/1.0 (contact@email)"
-HH_UA = {"User-Agent": "nanny-watch/1.0 (%s)" % os.environ.get("HH_CONTACT", "nanny-watch@users.noreply.github.com"),
-         "HH-User-Agent": "nanny-watch/1.0 (%s)" % os.environ.get("HH_CONTACT", "nanny-watch@users.noreply.github.com")}
-BROWSER = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
-}
+
 AVITO_IMP = "safari180_ios"
 XRAY_URL = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
@@ -505,18 +498,9 @@ def inbox(cfg, state):
             for d in data]
 
 
-# ── hh.ru через VLESS-туннель ──────────────────────────────────────────
-def _hh_items(data):
-    res = []
-    for v in data.get("items", []):
-        sn = v.get("snippet") or {}
-        res.append(_item("hh", v["id"], v["name"], v["alternate_url"],
-                         f'{sn.get("requirement","")} {sn.get("responsibility","")}',
-                         _salary(v.get("salary")),
-                         (v.get("employer") or {}).get("name", ""),
-                         (v.get("area") or {}).get("name", ""),
-                         _ts(v.get("published_at"))))
-    return res
+# ── hh.ru: HTML-выдача (API без токена закрыт с апреля 2026) ──────────
+HH_IMP = "chrome"
+HH_STATE_RE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
 
 
 def _wait_port(port, timeout=6.0):
@@ -530,12 +514,124 @@ def _wait_port(port, timeout=6.0):
     return False
 
 
+def _find_vacancies(obj, depth=0):
+    """Ищет в JSON список вакансий: список словарей с vacancyId/name под ключом vacancies."""
+    if depth > 6: return None
+    if isinstance(obj, dict):
+        v = obj.get("vacancies")
+        if isinstance(v, list) and v and isinstance(v[0], dict) and ("vacancyId" in v[0] or "name" in v[0]):
+            return v
+        for x in obj.values():
+            r = _find_vacancies(x, depth + 1)
+            if r: return r
+    elif isinstance(obj, list):
+        for x in obj[:50]:
+            r = _find_vacancies(x, depth + 1)
+            if r: return r
+    return None
+
+
+def _hh_comp(c):
+    if not isinstance(c, dict) or c.get("noCompensation"): return ""
+    lo, hi = c.get("from"), c.get("to")
+    cur = {"RUR": "₽", "RUB": "₽"}.get(c.get("currencyCode"), c.get("currencyCode") or "")
+    parts = []
+    if lo: parts.append(f"от {lo}")
+    if hi: parts.append(f"до {hi}")
+    return (" ".join(parts) + " " + cur).strip() if parts else ""
+
+
+def _hh_ts(v):
+    t = v.get("publicationTime") or v.get("creationTime") or {}
+    if isinstance(t, dict):
+        return int(t.get("@timestamp") or 0) or _ts(t.get("$"))
+    return _ts(t)
+
+
+def _hh_parse_state(page):
+    m = HH_STATE_RE.search(page)
+    if not m: return None
+    try:
+        data = json.loads(_html.unescape(m.group(1)))
+    except Exception:
+        return None
+    vac = (data.get("vacancySearchResult") or {}).get("vacancies") or _find_vacancies(data)
+    if vac is None: return None
+    out = []
+    for v in vac:
+        vid = v.get("vacancyId") or v.get("id")
+        if not vid: continue
+        link = ((v.get("links") or {}).get("desktop")) or f"https://hh.ru/vacancy/{vid}"
+        sn = v.get("snippet") or {}
+        text = " ".join(str(x) for x in (sn.get("req"), sn.get("resp"), sn.get("requirement"),
+                                         sn.get("responsibility"), v.get("workSchedule") or "") if x)
+        out.append(_item("hh", vid, v.get("name", ""), link, text, _hh_comp(v.get("compensation")),
+                         (v.get("company") or {}).get("name", ""),
+                         (v.get("area") or {}).get("name", ""), _hh_ts(v)))
+    return out
+
+
+def _hh_parse_cards(page):
+    soup = BeautifulSoup(page, "html.parser")
+    cards = soup.select('[data-qa="vacancy-serp__vacancy"]')
+    if not cards: return None
+    out = []
+    for cd in cards:
+        a = cd.select_one('[data-qa="serp-item__title"]') or cd.select_one("a[href*='/vacancy/']")
+        if not a: continue
+        href = a.get("href", "")
+        m = re.search(r"/vacancy/(\d+)", href)
+        if not m: continue
+        def tx(sel):
+            e = cd.select_one(sel)
+            return e.get_text(" ", strip=True) if e else ""
+        out.append(_item("hh", m.group(1), a.get_text(" ", strip=True),
+                         "https://hh.ru/vacancy/" + m.group(1),
+                         " ".join(x.get_text(" ", strip=True) for x in cd.select('[data-qa^="vacancy-serp__vacancy_snippet"]')),
+                         tx('[data-qa="vacancy-serp__vacancy-compensation"]'),
+                         tx('[data-qa="vacancy-serp__vacancy-employer"]'),
+                         tx('[data-qa="vacancy-serp__vacancy-address"]'), 0))
+    return out
+
+
+def _hh_parse(page):
+    r = _hh_parse_state(page)
+    return r if r is not None else _hh_parse_cards(page)
+
+
+def _hh_get(url, proxies=None, timeout=30):
+    from curl_cffi import requests as cq
+    s = cq.Session(impersonate=HH_IMP)
+    s.headers.update({"Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"})
+    cookies = os.environ.get("HH_COOKIES")
+    if cookies: s.headers.update({"Cookie": cookies})
+    return s.get(url, timeout=timeout, proxies=proxies)
+
+
+def _hh_try(url, label, proxies=None):
+    """-> список вакансий или None (причина в логе)."""
+    try:
+        r = _hh_get(url, proxies)
+    except Exception as e:
+        print(f"[hh] {label}: {type(e).__name__}: {str(e)[:100]}")
+        return None
+    if r.status_code != 200:
+        print(f"[hh] {label}: {r.status_code} | {r.text[:120]!r}")
+        return None
+    out = _hh_parse(r.text)
+    if out is None:
+        t = re.search(r"<title>(.*?)</title>", r.text, re.S)
+        cap = "captcha" in r.text.lower() or "antibot" in r.text.lower()
+        print(f"[hh] {label}: 200, но выдача не разобрана (html {len(r.text)} б, "
+              f"title={(t.group(1).strip()[:60] if t else None)!r}, капча={cap})")
+    return out
+
+
 def hh(cfg, state):
     c = cfg["sources"].get("hh") or {}
     if not c.get("enabled"):
         print("[hh] выключен в конфиге")
         return []
-
     queries = c.get("queries") or []
     if not queries:
         print("[hh] нет запросов в конфиге")
@@ -549,45 +645,28 @@ def hh(cfg, state):
         return []
     state["hh_try_ts"] = now
 
-    area = state.get("hh_area")
-    if not area:
-        try:
-            j = requests.get("https://api.hh.ru/suggests/areas", headers=HH_UA,
-                             params={"text": c.get("area", "Краснодар")}, timeout=20).json()
-            area = j["items"][0]["id"]
-            state["hh_area"] = area
-            print(f"[hh] area id: {area}")
-        except Exception as e:
-            print(f"[hh] не получил area: {type(e).__name__}: {str(e)[:120]}")
-            return []
+    area = state.get("hh_area") or c.get("area_id") or 53  # 53 = Краснодар
+    days = int(c.get("days", 3))
 
     def url_for(q):
-        return (f"https://api.hh.ru/vacancies?text={q}&area={area}&search_field=name"
-                f"&period={c.get('days', 3)}&per_page=50&order_by=publication_time")
+        return ("https://hh.ru/search/vacancy?" + "&".join([
+            "text=" + requests.utils.quote(q), f"area={area}", "search_field=name",
+            "order_by=publication_time", f"search_period={days}", "items_on_page=50"]))
 
     out, pending = [], []
-
-    # 1. напрямую
     for q in queries:
-        try:
-            r = requests.get(url_for(q), timeout=30, headers=HH_UA)
-        except Exception as e:
-            print(f"[hh] {q}: {type(e).__name__}: {str(e)[:120]}")
+        items = _hh_try(url_for(q), f"{q} напрямую")
+        if items is None:
             pending.append(q)
-            continue
-        if r.status_code == 200:
-            items = _hh_items(r.json())
+        else:
             print(f"[hh] {q}: {len(items)} вакансий напрямую")
             out += items
-        else:
-            print(f"[hh] {q}: {r.status_code} напрямую")
-            pending.append(q)
-        time.sleep(0.5)
+        time.sleep(1)
 
     if not pending or not c.get("vless_enabled"):
+        if pending: print(f"[hh] не удалось получить: {', '.join(pending)}")
         return out
 
-    # 2. через VLESS-туннель: список узлов и xray — один раз на все запросы
     nodes = _vless_nodes(c.get("vless_source", ""))
     if not nodes or not _xray_ready():
         return out
@@ -597,6 +676,7 @@ def hh(cfg, state):
     px = "socks5h://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
     tries = int(c.get("vless_tries", 5))
+    seen_status = set()
 
     for node in nodes[:tries]:
         proc = None
@@ -606,36 +686,25 @@ def hh(cfg, state):
             proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not _wait_port(10808):
-                print(f"[hh] прокси {node['key']}: xray не поднялся")
                 continue
-            ok = False
             for q in list(pending):
-                try:
-                    r2 = requests.get(url_for(q), timeout=25, headers=HH_UA, proxies=proxies)
-                except Exception as e:
-                    print(f"[hh] прокси {node['key']}: {type(e).__name__}: {str(e)[:120]}")
+                items = _hh_try(url_for(q), f"{q} через {node['key']}", proxies)
+                if items is None:
                     break
-                if r2.status_code != 200:
-                    print(f"[hh] {q}: {r2.status_code} через прокси {node['key']}")
-                    break
-                items = _hh_items(r2.json())
-                print(f"[hh] {q}: {len(items)} вакансий через прокси {node['key']}")
+                print(f"[hh] {q}: {len(items)} вакансий через {node['key']}")
                 out += items
                 pending.remove(q)
                 state["hh_node"] = node["key"]
-                ok = True
-                time.sleep(0.5)
-            if ok and not pending:
-                break
-            if ok:  # узел рабочий, но часть запросов не прошла — не перебираем дальше
-                break
+                time.sleep(1)
         except Exception as e:
-            print(f"[hh] прокси {node['key']}: {type(e).__name__}: {str(e)[:120]}")
+            print(f"[hh] узел {node['key']}: {type(e).__name__}: {str(e)[:100]}")
         finally:
             if proc:
                 proc.terminate()
                 try: proc.wait(timeout=5)
                 except Exception: proc.kill()
+        if not pending or state.get("hh_node") == node["key"]:
+            break
 
     if pending:
         print(f"[hh] не удалось получить: {', '.join(pending)}")
