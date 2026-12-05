@@ -56,16 +56,37 @@ def score(i, b):
     return s
 
 
+def extract_city(place):
+    if not place: return ""
+    parts = [p.strip() for p in place.split(",")]
+    return parts[0] if parts else place
+
+
 def card(i):
     badge = "🔥 " if i.get("_score", 0) >= 3 else ""
+    src = i["source"].upper()
     L = [f'{badge}🍼 <b>{html.escape(i["title"][:180])}</b>']
     if i["salary"]: L.append("💰 " + html.escape(i["salary"]))
     ph = phones(i)
     if ph: L.append("📞 " + "  ".join(ph))
-    meta = " · ".join(x for x in (i["company"], i["place"]) if x)
-    if meta: L.append("🏠 " + html.escape(meta))
+    
+    city = extract_city(i.get("place", ""))
+    district = i.get("place", "").replace(city, "").lstrip(", ").strip() if city else i.get("place", "")
+    
+    meta_parts = []
+    if city:
+        meta_parts.append(f"<b>{html.escape(city.upper())}</b>")
+    if district:
+        meta_parts.append(html.escape(district))
+    if i.get("company"):
+        meta_parts.append(html.escape(i["company"]))
+    if meta_parts:
+        L.append("🏠 " + " · ".join(meta_parts))
+    
     when = datetime.fromtimestamp(i["ts"], TZ).strftime("%d.%m %H:%M") if i["ts"] else ""
-    L.append("🕒 " + (when + " · " if when else "") + html.escape(i["source"]))
+    src_display = f"<b>{html.escape(src)}</b>"
+    L.append("🕒 " + (when + " · " if when else "") + src_display)
+    
     if i["text"] and norm(i["text"]) != norm(i["title"]):
         L.append("<blockquote>" + html.escape(i["text"][:300]) + "</blockquote>")
     return "\n".join(L)
@@ -180,32 +201,42 @@ def main():
             print("[не по теме] заголовки отсеянных:")
             for d in dropped[:12]: print("   ", d)
 
+        q = cfg["notify"].get("quiet_hours")
+        h = datetime.now(TZ).hour
+        quiet = bool(q) and (h >= q[0] or h < q[1])
         limit = cfg["notify"].get("max_per_run", 15)
         batch = 15
         sent = 0
 
-        for i in fresh[:limit]:
-            if tg_send(card(i), i["url"]):
+        if quiet:
+            print(f"тихие часы: {len(fresh)} отложены до 08:00")
+            for i in fresh:
                 seen[key(i)] = now
                 if fp(i): seen[fp(i)] = now
-                sent += 1
-                save(state, now)
-            else:
-                print("[tg] отправка не удалась — останавливаюсь, остаток уйдёт в следующий прогон")
-                break
-            time.sleep(1.5)
-
-        rest = fresh[sent:]
-        if rest and sent:
-            chunk = rest[:batch]
-            body = f"📦 Ещё {len(rest)} (в списке {len(chunk)}):\n" + "\n".join(
-                f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in chunk)
-            if tg_send(body):
-                for i in chunk:
+            sent = 0
+        else:
+            for i in fresh[:limit]:
+                if tg_send(card(i), i["url"]):
                     seen[key(i)] = now
                     if fp(i): seen[fp(i)] = now
-                sent += len(chunk)
-                save(state, now)
+                    sent += 1
+                    save(state, now)
+                else:
+                    print("[tg] отправка не удалась — останавливаюсь, остаток уйдёт в следующий прогон")
+                    break
+                time.sleep(1.5)
+
+            rest = fresh[sent:]
+            if rest and sent:
+                chunk = rest[:batch]
+                body = f"📦 Ещё {len(rest)} (в списке {len(chunk)}):\n" + "\n".join(
+                    f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>' for i in chunk)
+                if tg_send(body):
+                    for i in chunk:
+                        seen[key(i)] = now
+                        if fp(i): seen[fp(i)] = now
+                    sent += len(chunk)
+                    save(state, now)
 
         left = len(fresh) - sent
         print(f"отправлено {sent}, на следующий прогон отложено {left}")
