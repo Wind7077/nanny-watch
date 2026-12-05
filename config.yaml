@@ -62,7 +62,7 @@ sources:
     enabled: true
     min_gap_min: 3
     vless_enabled: true
-    vless_source: "https://raw.githubusercontent.com/w177/tg-poxies-scan/main/proxy.txt"
+    vless_source: "https://vless.svinakraft.workers.dev/ru.txt"
     vless_tries: 25
     urls:
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104"
@@ -78,7 +78,7 @@ sources:
       - "бебиситтер"
     min_gap_min: 2
     vless_enabled: true
-    vless_source: "https://raw.githubusercontent.com/w177/tg-poxies-scan/main/proxy.txt"
+    vless_source: "https://vless.svinakraft.workers.dev/ru.txt"
     vless_tries: 25
   
   tg:
