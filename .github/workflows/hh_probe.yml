@@ -1,0 +1,37 @@
+name: hh_probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements.txt
+      - name: probe
+        env:
+          HH_COOKIES: ${{ secrets.HH_COOKIES }}
+        run: |
+          python - <<'PY'
+          import re, sources as S
+          from curl_cffi import requests as cq
+          url = "https://hh.ru/search/vacancy?text=%D0%BD%D1%8F%D0%BD%D1%8F&area=53&search_field=name&order_by=publication_time&search_period=3&items_on_page=50"
+          import os
+          ck = os.environ.get("HH_COOKIES")
+          print("куки заданы:", bool(ck))
+          for imp in ["chrome", "chrome131", "safari180_ios", "firefox"]:
+              try:
+                  s = cq.Session(impersonate=imp)
+                  s.headers.update({"Accept-Language": "ru-RU,ru;q=0.9"})
+                  if ck: s.headers.update({"Cookie": ck})
+                  r = s.get(url, timeout=30)
+                  t = re.search(r"<title>(.*?)</title>", r.text, re.S)
+                  st = bool(S.HH_STATE_RE.search(r.text))
+                  items = S._hh_parse(r.text) if r.status_code == 200 else None
+                  print(f"{imp:14} HTTP {r.status_code} | {len(r.text)} б | title={(t.group(1).strip()[:50] if t else None)!r} | state={st} | разобрано={None if items is None else len(items)}")
+                  if items: print("   пример:", items[0]["title"], "|", items[0]["company"], "|", items[0]["salary"])
+                  if r.status_code != 200 or items is None: print("   тело:", r.text[:200].replace("\n", " "))
+              except Exception as e:
+                  print(f"{imp:14} {type(e).__name__}: {str(e)[:100]}")
+          PY
