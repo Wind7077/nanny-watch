@@ -25,7 +25,6 @@ jobs:
           VK_TOKEN:     ${{ secrets.VK_TOKEN }}
           AVITO_PROXY:  ${{ secrets.AVITO_PROXY }}
           AVITO_COOKIES: ${{ secrets.AVITO_COOKIES }}
-          HH_COOKIES:   ${{ secrets.HH_COOKIES }}
       - name: save state
         if: always()
         run: |
