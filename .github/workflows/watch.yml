@@ -24,6 +24,7 @@ jobs:
           TG_SESSION:   ${{ secrets.TG_SESSION }}
           VK_TOKEN:     ${{ secrets.VK_TOKEN }}
           AVITO_PROXY:  ${{ secrets.AVITO_PROXY }}
+          AVITO_COOKIES: ${{ secrets.AVITO_COOKIES }}
       - name: save state
         if: always()
         run: |
