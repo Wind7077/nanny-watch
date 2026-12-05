@@ -6,6 +6,8 @@ import sources
 
 STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
 PHONE = re.compile("(?:[+]7|8)[ ()-]*[0-9]{3}[ ()-]*[0-9]{3}[ -]*[0-9]{2}[ -]*[0-9]{2}")
+SRC_NAME = {"avito": "AVITO", "hh": "HH.RU", "pomogatel": "POMOGATEL.RU", "tg": "TELEGRAM",
+            "vk": "VK", "mail": "ПОЧТА", "web": "WEB", "inbox": "INBOX"}
 SOURCES = ["pomogatel", "avito", "tg", "vk", "mail", "web", "inbox", "hh"]
 
 
@@ -58,14 +60,15 @@ def score(i, b):
 
 def card(i):
     badge = "🔥 " if i.get("_score", 0) >= 3 else ""
-    L = [f'{badge}🍼 <b>{html.escape(i["title"][:180])}</b>']
+    L = [f'📌 <b>{html.escape(SRC_NAME.get(i["source"], i["source"].upper()))}</b>',
+         f'{badge}🍼 <b>{html.escape(i["title"][:180])}</b>']
     if i["salary"]: L.append("💰 " + html.escape(i["salary"]))
     ph = phones(i)
     if ph: L.append("📞 " + "  ".join(ph))
     meta = " · ".join(x for x in (i["company"], i["place"]) if x)
     if meta: L.append("🏠 " + html.escape(meta))
     when = datetime.fromtimestamp(i["ts"], TZ).strftime("%d.%m %H:%M") if i["ts"] else ""
-    L.append("🕒 " + (when + " · " if when else "") + html.escape(i["source"]))
+    if when: L.append("🕒 " + when)
     if i["text"] and norm(i["text"]) != norm(i["title"]):
         L.append("<blockquote>" + html.escape(i["text"][:400]) + "</blockquote>")
     return "\n".join(L)
@@ -211,7 +214,7 @@ def main():
                 chunk = rest[:batch]
                 body = f"📦 Ещё {len(rest)} (в списке {len(chunk)}):\n"
                 body += "\n".join(
-                    f'• <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>'
+                    f'• <b>{html.escape(SRC_NAME.get(i["source"], i["source"].upper()))}</b> · <a href="{html.escape(i["url"])}">{html.escape(i["title"][:70])}</a>'
                     for i in chunk
                 )
                 if tg_send(body):
