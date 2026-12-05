@@ -12,24 +12,47 @@ jobs:
       - name: probe
         run: |
           python - <<'PY'
-          import re, sources as S
-          from curl_cffi import requests as cq
-          url = "https://hh.ru/search/vacancy?text=%D0%BD%D1%8F%D0%BD%D1%8F&area=53&search_field=name&order_by=publication_time&search_period=3&items_on_page=50"
-          import os
-          ck = None  # без кук
-          print("куки заданы:", bool(ck))
-          for imp in ["chrome", "chrome131", "safari180_ios", "firefox"]:
+          import json, re
+          import sources as S
+          from urllib.parse import quote
+
+          def url(q, area=53):
+              return ("https://hh.ru/search/vacancy?text=" + quote(q) + f"&area={area}"
+                      "&search_field=name&order_by=publication_time&search_period=3&items_on_page=50")
+
+          for q in ["няня", "гувернантка", "бебиситтер"]:
+              r = S._hh_get(url(q))
+              print(f"\n=== {q}: HTTP {r.status_code}, {len(r.text)} б")
+              data = S._hh_state(r.text)
+              if data is None:
+                  print("  state не найден"); continue
+              print("  верхние ключи:", list(data.keys())[:25])
+              vsr = data.get("vacancySearchResult")
+              if isinstance(vsr, dict):
+                  print("  vacancySearchResult ключи:", list(vsr.keys())[:25])
+                  vv = vsr.get("vacancies")
+                  print("  vsr.vacancies:", type(vv).__name__, len(vv) if isinstance(vv, list) else None)
+                  for k in vsr:
+                      if re.search("total|found|paging|count", k, re.I):
+                          print("  ", k, "=", json.dumps(vsr[k], ensure_ascii=False)[:200])
+              else:
+                  print("  vacancySearchResult:", type(vsr).__name__)
+              found = S._find_vacancies(data)
+              print("  _find_vacancies:", None if found is None else len(found))
+              items = S._hh_parse(r.text) or []
+              print("  источник:", S._HH_SRC, "| разобрано:", len(items))
+              for i in items[:10]:
+                  print("   -", i["id"], "|", i["title"][:60], "|", i["company"][:25], "|", i["salary"], "| текст:", len(i["text"]))
+              lst = (vsr or {}).get("vacancies") if isinstance(vsr, dict) else None
+              if lst:
+                  print("  ключи 1-й вакансии:", list(lst[0].keys()))
+                  print("  1-я вакансия:", json.dumps(lst[0], ensure_ascii=False)[:900])
+
+          # описание со страницы вакансии
+          if items:
               try:
-                  s = cq.Session(impersonate=imp)
-                  s.headers.update({"Accept-Language": "ru-RU,ru;q=0.9"})
-                  if ck: s.headers.update({"Cookie": ck})
-                  r = s.get(url, timeout=30)
-                  t = re.search(r"<title>(.*?)</title>", r.text, re.S)
-                  st = bool(S.HH_STATE_RE.search(r.text))
-                  items = S._hh_parse(r.text) if r.status_code == 200 else None
-                  print(f"{imp:14} HTTP {r.status_code} | {len(r.text)} б | title={(t.group(1).strip()[:50] if t else None)!r} | state={st} | разобрано={None if items is None else len(items)}")
-                  if items: print("   пример:", items[0]["title"], "|", items[0]["company"], "|", items[0]["salary"])
-                  if r.status_code != 200 or items is None: print("   тело:", r.text[:200].replace("\n", " "))
+                  d = S._hh_description(items[0]["id"])
+                  print("\nописание", items[0]["id"], "->", None if d is None else (len(d), d[:200]))
               except Exception as e:
-                  print(f"{imp:14} {type(e).__name__}: {str(e)[:100]}")
+                  print("описание:", type(e).__name__, str(e)[:120])
           PY
