@@ -13,6 +13,7 @@ BROWSER = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
+AVITO_IMP = "safari180_ios"
 XRAY_URL = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
 CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "Санкт-Петербург",
           "sochi": "Сочи", "ekaterinburg": "Екатеринбург", "novosibirsk": "Новосибирск",
@@ -91,12 +92,138 @@ def pomogatel(cfg, state):
     return out
 
 
-# ── Авито: ДОСЛОВНО по твоему рабочему коду ─────────────────────────────
+# ── xray бинарник ───────────────────────────────────────────────────────
+def _xray_ready():
+    if os.path.exists("xr/xray"): return True
+    try:
+        z = requests.get(XRAY_URL, timeout=90)
+        if z.status_code != 200:
+            print(f"[vless] xray не скачался: HTTP {z.status_code}")
+            return False
+        zipfile.ZipFile(io.BytesIO(z.content)).extractall("xr")
+        os.chmod("xr/xray", 0o755)
+        print("[vless] xray скачан")
+        return True
+    except Exception as e:
+        print("[vless] xray не скачался:", type(e).__name__)
+        return False
+
+
+# ── Парсер VLESS URL (безопасный, без падений) ──────────────────────────
+def _unbracket(line):
+    if "@[" not in line: return line
+    head, tail = line.split("@[", 1)
+    if "]:" not in tail: return line
+    ip, rest = tail.split("]:", 1)
+    if ip and all(ch.isdigit() or ch == "." for ch in ip):
+        return head + "@" + ip + ":" + rest
+    return line
+
+
+def _vless_nodes(src):
+    if not src: return []
+    try:
+        r = requests.get(src, timeout=30)
+        if r.status_code != 200:
+            print(f"[vless] список недоступен: HTTP {r.status_code}")
+            return []
+        txt = r.text
+    except Exception as e:
+        print("[vless] список недоступен:", type(e).__name__)
+        return []
+
+    pref, rest, bad, total = [], [], 0, 0
+    CAP = 1500
+    for line in txt.splitlines():
+        line = line.strip()
+        if not line.startswith("vless://"): continue
+        total += 1
+        if len(pref) >= CAP and len(rest) >= CAP: break
+        try:
+            u = urlparse(_unbracket(line))
+            host = u.hostname
+            if not host: continue
+            port = u.port or 443
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            label = unquote(u.fragment)
+            sec, net = q.get("security", "none"), q.get("type", "tcp")
+            if net == "raw": net = "tcp"
+            if sec == "reality" and net == "tcp":
+                stream = {"network": "tcp", "security": "reality", "realitySettings": {
+                    "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
+                    "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
+                    "spiderX": q.get("spx", "/")}}
+            elif sec == "tls" and net == "ws":
+                stream = {"network": "ws", "security": "tls",
+                          "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
+                                          "fingerprint": q.get("fp", "chrome")},
+                          "wsSettings": {"path": q.get("path", "/"),
+                                         "host": q.get("host", q.get("sni", ""))}}
+            else:
+                continue
+            conf = {"log": {"loglevel": "warning"},
+                    "inbounds": [{"listen": "127.0.0.1", "port": 10808,
+                                  "protocol": "socks", "settings": {"udp": False}}],
+                    "outbounds": [{"protocol": "vless",
+                        "settings": {"vnext": [{"address": host, "port": port,
+                            "users": [{"id": unquote(u.username or ""), "encryption": "none",
+                                       "flow": q.get("flow", "")}]}]},
+                        "streamSettings": stream}]}
+            node = {"key": str(host) + ":" + str(port), "label": label[:36], "conf": conf}
+            low = label.lower()
+            hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("обход" in low) \
+                   or ("россия" in low) or ("бел" in low)
+            if hint and len(pref) < CAP: pref.append(node)
+            elif not hint and len(rest) < CAP: rest.append(node)
+        except Exception:
+            bad += 1
+            continue
+    nodes = pref + rest
+    print(f"[vless] vless-строк {total}, кривых {bad}, пригодных {len(nodes)} (приоритетных {len(pref)})")
+    return nodes
+
+
+# ── Парсер HTML Авито ───────────────────────────────────────────────────
+def _avito_parse(html, slug, city):
+    marker = "window.__initialData__ = "
+    p = html.find(marker)
+    if p < 0: return None
+    try:
+        raw, _ = json.JSONDecoder().raw_decode(html, p + len(marker))
+        data = json.loads(raw)
+    except Exception:
+        return None
+    items = (data.get("search") or {}).get("allItems") or {}
+    out = []
+    for obj in items.values():
+        v = obj.get("value") or {}
+        path = v.get("uri_mweb") or ""
+        if not path.startswith("/" + slug + "/"): continue
+        loc = v.get("location") or " · ".join(
+            g.get("content", "") for g in (v.get("geoReferences") or []))
+        place = city + (", " + loc if loc else "")
+        seller = (v.get("sellerInfo") or {}).get("displayName") or ""
+        company = seller + (" (агентство)" if v.get("userType") == "company" else "")
+        text = " ".join(x for x in (v.get("schedule", ""),
+                                    (v.get("keyAttributes") or {}).get("text", ""),
+                                    v.get("description") or "") if x)
+        out.append(_item("avito", v.get("id"), v.get("title", ""),
+                         "https://www.avito.ru" + path.split("?")[0],
+                         text=text[:600], salary=v.get("price") or "",
+                         company=company, place=place, ts=int(v.get("time") or 0)))
+    return out
+
+
+# ── Авито: cookies → платный прокси → напрямую → VLESS-туннель ─────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
-    if not c.get("enabled"): return []
+    if not c.get("enabled"):
+        print("[avito] выключен в конфиге")
+        return []
     urls = c.get("urls") or []
-    if not urls: return []
+    if not urls:
+        print("[avito] нет URL в конфиге")
+        return []
     from curl_cffi import requests as cq
     now = int(time.time())
 
@@ -108,10 +235,9 @@ def avito(cfg, state):
     state["avito_try_ts"] = now
 
     n = int(state.get("avito_rot", 0)) % len(urls)
-    AVITO = urls[n]
-    slug = AVITO.split("avito.ru/")[-1].split("/")[0].split("?")[0]
+    url = urls[n]
+    slug = url.split("avito.ru/")[-1].split("/")[0].split("?")[0]
     city = CITIES.get(slug, slug)
-    MARK = "window.__initialData__ = "
 
     def finish(out, how):
         state["avito_rot"] = (n + 1) % len(urls)
@@ -120,118 +246,109 @@ def avito(cfg, state):
         print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {how})")
         return out
 
-    # Скачиваем xray
-    if not os.path.exists("xr/xray"):
+    # 1. Cookies из браузера
+    cookies = os.environ.get("AVITO_COOKIES")
+    if cookies:
         try:
-            z = requests.get(XRAY_URL, timeout=90)
-            zipfile.ZipFile(io.BytesIO(z.content)).extractall("xr")
-            os.chmod("xr/xray", 0o755)
-            print("[vless] xray скачан")
+            s = cq.Session(impersonate=AVITO_IMP)
+            s.headers.update({"Cookie": cookies})
+            r = s.get(url, timeout=25)
+            if r.status_code == 200:
+                out = _avito_parse(r.text, slug, city)
+                if out is not None: return finish(out, "cookies из браузера")
+            print(f"[avito:{city}] cookies {r.status_code}")
         except Exception as e:
-            print("[vless] xray не скачался:", type(e).__name__)
-            return []
+            print(f"[avito:{city}] cookies {type(e).__name__}")
 
-    # Скачиваем список VLESS
-    SRC = c.get("vless_source", "")
-    if not SRC:
-        print("[vless] vless_source не задан в config.yaml")
-        return []
+    # 2. Платный прокси (если задан)
+    paid = os.environ.get("AVITO_PROXY")
+    if paid:
+        try:
+            r = cq.Session(impersonate=AVITO_IMP).get(
+                url, timeout=30, proxies={"http": paid, "https": paid})
+            if r.status_code == 200:
+                out = _avito_parse(r.text, slug, city)
+                if out is not None: return finish(out, "платный прокси")
+            print(f"[avito:{city}] платный прокси {r.status_code}")
+        except Exception as e:
+            print(f"[avito:{city}] платный прокси {type(e).__name__}")
+
+    # 3. Прямая попытка
     try:
-        txt = requests.get(SRC, timeout=25).text
+        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
+        if r.status_code == 200:
+            out = _avito_parse(r.text, slug, city)
+            if out is not None: return finish(out, "напрямую")
+        print(f"[avito:{city}] напрямую {r.status_code}")
     except Exception as e:
-        print("[vless] список недоступен:", type(e).__name__)
+        print(f"[avito:{city}] напрямую {type(e).__name__}")
+
+    # 4. VLESS-туннель
+    if not c.get("vless_enabled"):
+        print("[avito] vless выключен, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
         return []
 
-    # Парсим VLESS — ДОСЛОВНО из твоего рабочего кода
-    cands = []
-    for line in txt.splitlines():
-        line = line.strip()
-        if not line.startswith("vless://"): continue
-        u = urlparse(line)
-        q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        label = unquote(u.fragment)
-        sec, net = q.get("security", "none"), q.get("type", "tcp")
-        if net == "raw": net = "tcp"
-        hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("Россия" in label) or ("RU" in label.upper())
-        if not hint: continue
-        if sec == "reality" and net == "tcp":
-            stream = {"network": "tcp", "security": "reality", "realitySettings": {
-                "serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"),
-                "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""),
-                "spiderX": q.get("spx", "/")}}
-        elif sec == "tls" and net == "ws":
-            stream = {"network": "ws", "security": "tls",
-                      "tlsSettings": {"serverName": q.get("sni", q.get("host", "")),
-                                      "fingerprint": q.get("fp", "chrome")},
-                      "wsSettings": {"path": q.get("path", "/"),
-                                     "host": q.get("host", q.get("sni", ""))}}
-        else:
-            continue
-        cfg_xray = {"log": {"loglevel": "warning"},
-               "inbounds": [{"listen": "127.0.0.1", "port": 10808,
-                             "protocol": "socks", "settings": {"udp": False}}],
-               "outbounds": [{"protocol": "vless",
-                   "settings": {"vnext": [{"address": u.hostname, "port": u.port or 443,
-                       "users": [{"id": unquote(u.username or ""), "encryption": "none",
-                                  "flow": q.get("flow", "")}]}]},
-                   "streamSettings": stream}]}
-        cands.append((label[:38], u.hostname, cfg_xray))
-
-    print(f"[vless] кандидатов: {len(cands)}")
-    if not cands:
-        print("[vless] нет пригодных узлов")
+    nodes = _vless_nodes(c.get("vless_source", ""))
+    if not nodes:
+        print("[avito] vless-узлы не получены, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
         return []
 
-    # Перебор узлов — ДОСЛОВНО из твоего рабочего кода
+    if not _xray_ready():
+        print("[avito] xray недоступен, завершаю")
+        state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
+        return []
+
+    remembered = state.get("avito_node")
+    if remembered:
+        nodes.sort(key=lambda x: 0 if x["key"] == remembered else 1)
+
     px = "socks5://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
     tries = int(c.get("vless_tries", 8))
-
-    for label, host, cfg_xray in cands[:tries]:
-        with open("xr/c.json", "w") as f: json.dump(cfg_xray, f)
-        p = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
+    for node in nodes[:tries]:
         try:
-            ip = cq.get("https://api.ipify.org?format=json", timeout=10, proxies=proxies).json().get("ip")
-            print(f"[vless] {label} | {host} | exit {ip}")
-            r = cq.Session(impersonate="safari180_ios").get(AVITO, timeout=25, proxies=proxies)
-            print(f"[avito:{city}] {r.status_code}")
-            if r.status_code == 200:
-                k = r.text.find(MARK)
-                if k >= 0:
-                    raw, _ = json.JSONDecoder().raw_decode(r.text, k + len(MARK))
-                    d = json.loads(raw)
-                    items = (d.get("search") or {}).get("allItems") or {}
-                    out = []
-                    for obj in items.values():
-                        v = obj.get("value") or {}
-                        path = v.get("uri_mweb") or ""
-                        if not path.startswith("/" + slug + "/"): continue
-                        loc = v.get("location") or " · ".join(
-                            g.get("content", "") for g in (v.get("geoReferences") or []))
-                        place = city + (", " + loc if loc else "")
-                        seller = (v.get("sellerInfo") or {}).get("displayName") or ""
-                        company = seller + (" (агентство)" if v.get("userType") == "company" else "")
-                        text = " ".join(x for x in (v.get("schedule", ""),
-                                                    (v.get("keyAttributes") or {}).get("text", ""),
-                                                    v.get("description") or "") if x)
-                        out.append(_item("avito", v.get("id"), v.get("title", ""),
-                                         "https://www.avito.ru" + path.split("?")[0],
-                                         text=text[:600], salary=v.get("price") or "",
-                                         company=company, place=place, ts=int(v.get("time") or 0)))
-                    if out:
-                        state["avito_node"] = host
-                        return finish(out, f"туннель {host} exit {ip}")
+            with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
         except Exception as e:
-            print(f"[vless] {label} | {host} -> {type(e).__name__}")
+            print("[vless]", node["key"], "запись конфига:", type(e).__name__)
+            continue
+        proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3)
+        exit_ip = None
+        try:
+            try:
+                ip_r = cq.get("https://api.ipify.org?format=json", timeout=8, proxies=proxies)
+                if ip_r.status_code == 200:
+                    exit_ip = ip_r.json().get("ip")
+                    print(f"[vless] {node['key']} exit {exit_ip}")
+                else:
+                    print(f"[vless] {node['key']} ipify {ip_r.status_code} — пропускаю")
+                    continue
+            except Exception as e:
+                print(f"[vless] {node['key']} узел не отвечает ({type(e).__name__}) — пропускаю")
+                continue
+
+            r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25, proxies=proxies)
+            if r.status_code == 200:
+                out = _avito_parse(r.text, slug, city)
+                if out is not None:
+                    state["avito_node"] = node["key"]
+                    return finish(out, f"туннель {node['key']} exit {exit_ip}")
+                print(f"[vless] {node['key']} 200, но данные не разобрались")
+            else:
+                print(f"[vless] {node['key']} -> Авито {r.status_code}")
+        except Exception as e:
+            print(f"[vless] {node['key']} {type(e).__name__}")
         finally:
-            p.terminate()
-            try: p.wait(timeout=5)
-            except Exception: p.kill()
+            proc.terminate()
+            try: proc.wait(timeout=5)
+            except Exception: proc.kill()
+        time.sleep(1)
 
     state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-    print(f"[avito] заход {n + 1}/{len(urls)} не удался")
+    print(f"[avito] заход {n + 1}/{len(urls)} не удался, повторим на следующем интервале")
     return []
 
 
