@@ -215,7 +215,7 @@ def _avito_parse(html, slug, city):
     return out
 
 
-# ── Авито: cookies → платный прокси → напрямую → VLESS-туннель ─────────
+# ── Авито: ВСЕ ссылки за один прогон через один рабочий туннель ─────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
     if not c.get("enabled"):
@@ -228,58 +228,65 @@ def avito(cfg, state):
     from curl_cffi import requests as cq
     now = int(time.time())
 
-    gap = int(c.get("min_gap_min", 30)) * 60
+    gap = int(c.get("min_gap_min", 15)) * 60
     prev = int(state.get("avito_try_ts", 0))
     if now - prev < gap:
         print(f"[avito] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
         return []
     state["avito_try_ts"] = now
 
-    n = int(state.get("avito_rot", 0)) % len(urls)
-    url = urls[n]
-    slug = url.split("avito.ru/")[-1].split("/")[0].split("?")[0]
-    city = CITIES.get(slug, slug)
+    def meta(u):
+        slug = u.split("avito.ru/")[-1].split("/")[0].split("?")[0]
+        return slug, CITIES.get(slug, slug)
 
-    def finish(out, how):
-        state["avito_rot"] = (n + 1) % len(urls)
+    def sweep(sess, proxies, label):
+        out, ok = [], 0
+        for u in urls:
+            slug, city = meta(u)
+            try:
+                r = sess.get(u, timeout=25, proxies=proxies)
+            except Exception as e:
+                print(f"[avito:{city}] {label}: {type(e).__name__}")
+                if not ok: return out, ok
+                continue
+            if r.status_code != 200:
+                print(f"[avito:{city}] {label}: {r.status_code}")
+                if not ok: return out, ok
+                continue
+            got = _avito_parse(r.text, slug, city)
+            if got is None:
+                print(f"[avito:{city}] {label}: 200, выдача не разобрана")
+                if not ok: return out, ok
+                continue
+            print(f"[avito:{city}] {len(got)} объявлений ({label})")
+            out += got
+            ok += 1
+            time.sleep(1.5)
+        return out, ok
+
+    def done(out, ok, how):
         state["avito_ok_ts"] = now
         state["avito_fail"] = 0
-        print(f"[avito:{city}] {len(out)} объявлений (запрос {n + 1}/{len(urls)}, {how})")
+        print(f"[avito] итого {len(out)} объявлений, ссылок отработало {ok}/{len(urls)} ({how})")
         return out
-
-    cookies = os.environ.get("AVITO_COOKIES")
-    if cookies:
-        try:
-            s = cq.Session(impersonate=AVITO_IMP)
-            s.headers.update({"Cookie": cookies})
-            r = s.get(url, timeout=25)
-            if r.status_code == 200:
-                out = _avito_parse(r.text, slug, city)
-                if out is not None: return finish(out, "cookies из браузера")
-            print(f"[avito:{city}] cookies {r.status_code}")
-        except Exception as e:
-            print(f"[avito:{city}] cookies {type(e).__name__}")
 
     paid = os.environ.get("AVITO_PROXY")
     if paid:
         try:
-            r = cq.Session(impersonate=AVITO_IMP).get(
-                url, timeout=30, proxies={"http": paid, "https": paid})
-            if r.status_code == 200:
-                out = _avito_parse(r.text, slug, city)
-                if out is not None: return finish(out, "платный прокси")
-            print(f"[avito:{city}] платный прокси {r.status_code}")
+            s = cq.Session(impersonate=AVITO_IMP)
+            out, ok = sweep(s, {"http": paid, "https": paid}, "платный прокси")
+            if ok: return done(out, ok, "платный прокси")
         except Exception as e:
-            print(f"[avito:{city}] платный прокси {type(e).__name__}")
+            print("[avito] платный прокси:", type(e).__name__)
 
     try:
-        r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25)
-        if r.status_code == 200:
-            out = _avito_parse(r.text, slug, city)
-            if out is not None: return finish(out, "напрямую")
-        print(f"[avito:{city}] напрямую {r.status_code}")
+        s = cq.Session(impersonate=AVITO_IMP)
+        cookies = os.environ.get("AVITO_COOKIES")
+        if cookies: s.headers.update({"Cookie": cookies})
+        out, ok = sweep(s, None, "напрямую")
+        if ok: return done(out, ok, "напрямую")
     except Exception as e:
-        print(f"[avito:{city}] напрямую {type(e).__name__}")
+        print("[avito] напрямую:", type(e).__name__)
 
     if not c.get("vless_enabled"):
         print("[avito] vless выключен, завершаю")
@@ -291,7 +298,6 @@ def avito(cfg, state):
         print("[avito] vless-узлы не получены, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
         return []
-
     if not _xray_ready():
         print("[avito] xray недоступен, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
@@ -301,51 +307,45 @@ def avito(cfg, state):
     if remembered:
         nodes.sort(key=lambda x: 0 if x["key"] == remembered else 1)
 
-    px = "socks5://127.0.0.1:10808"
+    px = "socks5h://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
-    tries = int(c.get("vless_tries", 8))
-    for node in nodes[:tries]:
+    tries = int(c.get("vless_tries", 12))
+    tried = set()
+    for node in nodes:
+        if len(tried) >= tries: break
+        if node["key"] in tried: continue
+        tried.add(node["key"])
+        proc = None
         try:
             with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
-        except Exception as e:
-            print("[vless]", node["key"], "запись конфига:", type(e).__name__)
-            continue
-        proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-        exit_ip = None
-        try:
-            try:
-                ip_r = cq.get("https://api.ipify.org?format=json", timeout=8, proxies=proxies)
-                if ip_r.status_code == 200:
-                    exit_ip = ip_r.json().get("ip")
-                    print(f"[vless] {node['key']} exit {exit_ip}")
-                else:
-                    print(f"[vless] {node['key']} ipify {ip_r.status_code} — пропускаю")
-                    continue
-            except Exception as e:
-                print(f"[vless] {node['key']} узел не отвечает ({type(e).__name__}) — пропускаю")
+            proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not _wait_port(10808):
+                print(f"[vless] {node['key']} порт не поднялся")
                 continue
-
-            r = cq.Session(impersonate=AVITO_IMP).get(url, timeout=25, proxies=proxies)
-            if r.status_code == 200:
-                out = _avito_parse(r.text, slug, city)
-                if out is not None:
-                    state["avito_node"] = node["key"]
-                    return finish(out, f"туннель {node['key']} exit {exit_ip}")
-                print(f"[vless] {node['key']} 200, но данные не разобрались")
-            else:
-                print(f"[vless] {node['key']} -> Авито {r.status_code}")
+            try:
+                ip_r = cq.get("https://api.ipify.org?format=json", timeout=6, proxies=proxies)
+                exit_ip = ip_r.json().get("ip")
+                print(f"[vless] {node['key']} exit {exit_ip}")
+            except Exception as e:
+                print(f"[vless] {node['key']} не отвечает ({type(e).__name__}) — пропускаю")
+                continue
+            s = cq.Session(impersonate=AVITO_IMP)
+            out, ok = sweep(s, proxies, f"туннель {node['key']}")
+            if ok:
+                state["avito_node"] = node["key"]
+                return done(out, ok, f"туннель {node['key']} exit {exit_ip}")
         except Exception as e:
-            print(f"[vless] {node['key']} {type(e).__name__}")
+            print(f"[vless] {node['key']}: {type(e).__name__}")
         finally:
-            proc.terminate()
-            try: proc.wait(timeout=5)
-            except Exception: proc.kill()
-        time.sleep(1)
+            if proc:
+                proc.terminate()
+                try: proc.wait(timeout=5)
+                except Exception: proc.kill()
+        time.sleep(0.5)
 
     state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-    print(f"[avito] заход {n + 1}/{len(urls)} не удался, повторим на следующем интервале")
+    print("[avito] ни одна ссылка не отработала, повторим на следующем интервале")
     return []
 
 
