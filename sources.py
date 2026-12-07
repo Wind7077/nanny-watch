@@ -239,7 +239,7 @@ def avito(cfg, state):
         slug = u.split("avito.ru/")[-1].split("/")[0].split("?")[0]
         return slug, CITIES.get(slug, slug)
 
-        def sweep(sess, proxies, label):
+    def sweep(sess, proxies, label):
         out, ok = [], 0
         for u in urls:
             slug, city = meta(u)
@@ -248,17 +248,21 @@ def avito(cfg, state):
             except Exception as e:
                 print(f"[avito:{city}] {label}: {type(e).__name__}")
                 continue
+
             if r.status_code != 200:
                 print(f"[avito:{city}] {label}: HTTP {r.status_code}")
                 continue
+
             got = _avito_parse(r.text, slug, city)
             if got is None:
                 print(f"[avito:{city}] {label}: 200, выдача не разобрана")
                 continue
+
             print(f"[avito:{city}] {len(got)} объявлений ({label})")
             out += got
             ok += 1
             time.sleep(1.5)
+
         print(f"[avito:{label}] обработано ссылок: {ok}/{len(urls)}")
         return out, ok
 
