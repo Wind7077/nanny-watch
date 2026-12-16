@@ -7,9 +7,14 @@ import sources
 STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
 PHONE = re.compile("(?:[+]7|8)[ ()-]*[0-9]{3}[ ()-]*[0-9]{3}[ -]*[0-9]{2}[ -]*[0-9]{2}")
 SRC_NAME = {"avito": "AVITO", "hh": "HH.RU", "pomogatel": "POMOGATEL.RU",
-            "nashanyanya": "НАШАНЯНЯ.РУ",
+            "nashanyanya": "НАШАНЯНЯ.РУ", "washanyanya": "ВАША НЯНЯ · TG",
             "tg": "TELEGRAM", "vk": "VK", "mail": "ПОЧТА", "web": "WEB", "inbox": "INBOX"}
-SOURCES = ["pomogatel", "nashanyanya", "avito", "tg", "vk", "mail", "web", "inbox", "hh"]
+SOURCES = ["pomogatel", "nashanyanya", "washanyanya", "avito",
+           "tg", "vk", "mail", "web", "inbox", "hh"]
+
+# у канальных источников телефон — это менеджер агентства, а не работодатель:
+# один номер на десятки вакансий, дедуп по нему убил бы весь источник
+FP_SKIP = {"tg", "washanyanya"}
 
 def norm(s):
     return " ".join((s or "").lower().replace("ё", "е").split())
@@ -25,6 +30,7 @@ def phones(i):
     return list(dict.fromkeys(out))
 
 def fp(i):
+    if i["source"] in FP_SKIP: return None
     p = phones(i)
     return "fp:" + p[0] if p else None
 
@@ -132,7 +138,7 @@ def main():
         only = os.environ.get("ONLY_SOURCE")
         if only:
             # ручной прогон одного источника — всегда принудительно, без троттлинга
-            for k in ("nn_try_ts", "avito_try_ts", "hh_try_ts"):
+            for k in ("nn_try_ts", "wa_try_ts", "avito_try_ts", "hh_try_ts"):
                 state.pop(k, None)
             print(f"[probe] только {only}, троттлинг сброшен")
         items = []
