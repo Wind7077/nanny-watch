@@ -905,7 +905,8 @@ def hh(cfg, state):
         if items is None:
             pending.append(q)
         else:
-            print(f"[hh] {q}: {len(items)} вакансий напрямую [{_HH_SRC or 'cards'}]")
+            print(f"[hh] {q}: {len(items)} вакансий напрямую [{_HH_SRC or 'cards'}] "
+                  f"ids={[i['id'] for i in items[:4]]}")
             out += items
         time.sleep(1)
 
