@@ -6,18 +6,16 @@ import sources
 
 STATE, TZ = Path("state.json"), timezone(timedelta(hours=3))
 PHONE = re.compile("(?:[+]7|8)[ ()-]*[0-9]{3}[ ()-]*[0-9]{3}[ -]*[0-9]{2}[ -]*[0-9]{2}")
-SRC_NAME = {"avito": "AVITO", "hh": "HH.RU", "pomogatel": "POMOGATEL.RU", "tg": "TELEGRAM",
-            "vk": "VK", "mail": "ПОЧТА", "web": "WEB", "inbox": "INBOX"}
-SOURCES = ["pomogatel", "avito", "tg", "vk", "mail", "web", "inbox", "hh"]
-
+SRC_NAME = {"avito": "AVITO", "hh": "HH.RU", "pomogatel": "POMOGATEL.RU",
+            "nashanyanya": "НАШАНЯНЯ.РУ",
+            "tg": "TELEGRAM", "vk": "VK", "mail": "ПОЧТА", "web": "WEB", "inbox": "INBOX"}
+SOURCES = ["pomogatel", "nashanyanya", "avito", "tg", "vk", "mail", "web", "inbox", "hh"]
 
 def norm(s):
     return " ".join((s or "").lower().replace("ё", "е").split())
 
-
 def key(i):
     return f'{i["source"]}:{i["id"]}'
-
 
 def phones(i):
     out = []
@@ -26,11 +24,9 @@ def phones(i):
         if len(d) == 11: out.append("+7" + d[1:])
     return list(dict.fromkeys(out))
 
-
 def fp(i):
     p = phones(i)
     return "fp:" + p[0] if p else None
-
 
 def check(i, f, now):
     t = norm(i["title"] + " " + i["text"] + " " + i["company"])
@@ -47,7 +43,6 @@ def check(i, f, now):
         return "старше срока", []
     return "", []
 
-
 def score(i, b):
     t = norm(i["title"] + " " + i["text"] + " " + i["place"] + " " + i["company"])
     s = 0
@@ -56,7 +51,6 @@ def score(i, b):
     s -= sum(3 for k in b.get("minus", []) if norm(k) in t)
     if re.search("[0-9]{3,}", t): s += 1
     return s
-
 
 def card(i):
     badge = "🔥 " if i.get("_score", 0) >= 3 else ""
@@ -72,7 +66,6 @@ def card(i):
     if i["text"] and norm(i["text"]) != norm(i["title"]):
         L.append("<blockquote>" + html.escape(i["text"][:400]) + "</blockquote>")
     return "\n".join(L)
-
 
 def tg_send(text, url=None):
     tok = os.environ.get("TG_BOT_TOKEN")
@@ -106,7 +99,6 @@ def tg_send(text, url=None):
         time.sleep(0.5)
     return ok_any
 
-
 def save(state, now):
     seen = state.setdefault("seen", {})
     for k in list(seen):
@@ -121,7 +113,6 @@ def save(state, now):
         STATE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         print("[state] не записался:", type(e).__name__, e)
-
 
 def main():
     cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
@@ -234,7 +225,6 @@ def main():
         state["err_sig"] = sig
     finally:
         save(state, now)
-
 
 if __name__ == "__main__":
     main()
