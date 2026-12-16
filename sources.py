@@ -893,21 +893,33 @@ def hh(cfg, state):
 
     area = state.get("hh_area") or c.get("area_id") or 53  # 53 = Краснодар
     days = int(c.get("days", 3))
+    field = (c.get("search_field") or "").strip()
+    max_pages = max(1, int(c.get("pages", 2)))
 
-    def url_for(q):
-        return ("https://hh.ru/search/vacancy?" + "&".join([
-            "text=" + requests.utils.quote(q), f"area={area}", "search_field=name",
-            "order_by=publication_time", f"search_period={days}", "items_on_page=50"]))
+    def url_for(q, page=0):
+        parts = ["text=" + requests.utils.quote(q), f"area={area}",
+                 "order_by=publication_time", f"search_period={days}",
+                 "items_on_page=50"]
+        if field: parts.append("search_field=" + field)
+        if page: parts.append(f"page={page}")
+        return "https://hh.ru/search/vacancy?" + "&".join(parts)
 
-    out, pending = [], []
+    out, pending, ids = [], [], set()
     for q in queries:
-        items = _hh_try(url_for(q), f"{q} напрямую")
-        if items is None:
-            pending.append(q)
-        else:
-            print(f"[hh] {q}: {len(items)} вакансий напрямую [{_HH_SRC or 'cards'}] "
-                  f"ids={[i['id'] for i in items[:4]]}")
-            out += items
+        failed = False
+        for p in range(max_pages):
+            items = _hh_try(url_for(q, p), f"{q} стр.{p}")
+            if items is None:
+                if p == 0: failed = True
+                break
+            new = [i for i in items if i["id"] not in ids]
+            print(f"[hh] {q} стр.{p}: {len(items)} всего, {len(new)} новых "
+                  f"[{_HH_SRC or 'cards'}] ids={[i['id'] for i in new[:3]]}")
+            if not new: break          # hh проигнорировал page или выдача кончилась
+            ids.update(i["id"] for i in new)
+            out += new
+            if p + 1 < max_pages: time.sleep(1)
+        if failed: pending.append(q)
         time.sleep(1)
 
     _hh_fill_text(out, cfg, state)
@@ -925,7 +937,6 @@ def hh(cfg, state):
     px = "socks5h://127.0.0.1:10808"
     proxies = {"http": px, "https": px}
     tries = int(c.get("vless_tries", 5))
-    seen_status = set()
 
     for node in nodes[:tries]:
         proc = None
@@ -940,8 +951,10 @@ def hh(cfg, state):
                 items = _hh_try(url_for(q), f"{q} через {node['key']}", proxies)
                 if items is None:
                     break
-                print(f"[hh] {q}: {len(items)} вакансий через {node['key']}")
-                out += items
+                new = [i for i in items if i["id"] not in ids]
+                print(f"[hh] {q}: {len(new)} новых через {node['key']}")
+                ids.update(i["id"] for i in new)
+                out += new
                 pending.remove(q)
                 state["hh_node"] = node["key"]
                 time.sleep(1)
