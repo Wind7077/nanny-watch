@@ -20,10 +20,8 @@ CITIES = {"krasnodar": "Краснодар", "moskva": "Москва", "spb": "�
           "sochi": "Сочи", "ekaterinburg": "Екатеринбург", "novosibirsk": "Новосибирск",
           "rostov-na-donu": "Ростов-на-Дону", "kazan": "Казань"}
 
-
 def strip(s):
     return re.sub("<[^>]+>", "", s or "").strip()
-
 
 def _ts(x):
     if not x: return 0
@@ -33,12 +31,10 @@ def _ts(x):
         try: return int(parsedate_to_datetime(x).timestamp())
         except Exception: return 0
 
-
 def _item(source, id, title, url, text="", salary="", company="", place="", ts=0):
     return dict(source=source, id=str(id), title=strip(title)[:200], url=url,
                 text=strip(text)[:600], salary=salary, company=strip(company),
                 place=place, ts=ts or 0)
-
 
 def _salary(s):
     if not s: return ""
@@ -49,7 +45,6 @@ def _salary(s):
     if a: return f"от {f(a)} {cur}"
     if b: return f"до {f(b)} {cur}"
     return ""
-
 
 # ── Помогатель.ру ───────────────────────────────────────────────────────
 def pomogatel(cfg, state):
@@ -92,6 +87,141 @@ def pomogatel(cfg, state):
             print(f"[pomogatel] {type(e).__name__}: {e}")
     return out
 
+# ── НашаНяня.ру ─────────────────────────────────────────────────────────
+NN_MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+          "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+
+def _nn_ts(frag, now):
+    """'Сейчас' / '19 Nov' / '31 Oct' -> unix. Год додумываем по текущей дате."""
+    t = (frag or "").lower()
+    if "сейчас" in t or "сегодня" in t: return now
+    if "вчера" in t: return now - 86400
+    m = re.search(r"(\d{1,2})\s*([a-zа-я]{3})", t)
+    if not m: return 0
+    day, mon = int(m.group(1)), NN_MON.get(m.group(2)[:3])
+    if not mon: return 0
+    d = datetime.fromtimestamp(now)
+    year = d.year if (mon, day) <= (d.month, d.day) else d.year - 1
+    try:
+        return int(datetime(year, mon, day, 12, 0).timestamp())
+    except ValueError:
+        return 0
+
+def _nn_card(a, rx):
+    """Поднимаемся от ссылки вверх, пока в контейнере ровно одна вакансия."""
+    node, best = a, a
+    for _ in range(8):
+        p = node.parent
+        if p is None or p.name in ("body", "html"): break
+        ids = {m.group(1) for x in p.find_all("a", href=True)
+               for m in [rx.search(x["href"])] if m}
+        if len(ids) > 1: break
+        best, node = p, p
+        t = p.get_text(" ", strip=True)
+        if "вакансия от" in t.lower() and len(t) > 200: break
+    return best
+
+def _nn_parse(page, city, now):
+    rx = re.compile(r"/rabota-nyanya/" + re.escape(city) + r"/(\d{4,})(?=[/?#;]|$)")
+    soup = BeautifulSoup(page, "html.parser")
+    anchors = [a for a in soup.find_all("a", href=True) if rx.search(a["href"])]
+    if not anchors: return None
+
+    out, done = [], set()
+    for a in anchors:
+        vid = rx.search(a["href"]).group(1)
+        if vid in done: continue
+        card = _nn_card(a, rx)
+        txt = " ".join(card.get_text(" ", strip=True).split())
+        if len(txt) < 60: continue
+        done.add(vid)
+
+        title = ""
+        h = card.find(["h2", "h3", "h4"])
+        if h and len(h.get_text(strip=True)) > 8:
+            title = h.get_text(" ", strip=True)
+        if not title:
+            cands = [x.get_text(" ", strip=True) for x in card.find_all("a", href=True)
+                     if rx.search(x["href"]) and rx.search(x["href"]).group(1) == vid]
+            title = max(cands, key=len) if cands else txt[:80]
+
+        m = re.search(r"(?:от|до)?\s*\d[\d\s]*₽(?:\s*/\s*[а-яё]+)?", txt, re.I)
+        salary = " ".join(m.group(0).split()) if m else ""
+
+        m = re.search(r"([А-ЯЁ][А-Яа-яЁё\s,\-]{2,60}?)\s*(?:•\s*)?\d+\s*км\s*от\s*вас", txt)
+        place = m.group(1).strip(" ,") if m else ""
+        if not place:
+            m = re.search(r"(Краснодар(?:,\s*[А-Яа-яЁё\s]{3,30}округ)?)", txt)
+            place = m.group(1).strip() if m else "Краснодар"
+
+        m = re.search(r"Вакансия от:\s*(.{2,60}?)\s*(?:•|На сайте|$)", txt)
+        company = m.group(1).strip() if m else "Частное лицо"
+
+        m = re.search(r"На сайте:\s*(.{0,14})", txt)
+        ts = _nn_ts(m.group(1) if m else "", now)
+
+        work = " ".join(x for x in (
+            "Полная" if "Полная" in txt else "",
+            "Частичная" if "Частичная" in txt else "",
+            "С проживанием" if "С проживанием" in txt else
+            ("Без проживания" if "Без проживания" in txt else "")) if x)
+
+        body = txt
+        for junk in (title, place, salary, "На карте", "Карта", "Подробнее",
+                     "Вакансия от:", company, "Расписание"):
+            body = body.replace(junk, " ")
+        body = re.sub(r"На сайте:.*?(?=\s|$)", " ", body)
+        body = re.sub(r"\d+\s*км от вас", " ", body)
+        body = " ".join(body.split())
+
+        out.append(_item("nashanyanya", vid, title,
+                         f"https://nashanyanya.ru/rabota-nyanya/{city}/{vid}",
+                         text=(work + " " + body).strip()[:600],
+                         salary=salary, company=company, place=place, ts=ts))
+    return out
+
+def nashanyanya(cfg, state):
+    c = cfg["sources"].get("nashanyanya") or {}
+    if not c.get("enabled"):
+        print("[nashanyanya] выключен в конфиге"); return []
+    urls = c.get("urls") or []
+    if not urls:
+        print("[nashanyanya] нет URL в конфиге"); return []
+
+    now = int(time.time())
+    gap = int(c.get("min_gap_min", 5)) * 60
+    prev = int(state.get("nn_try_ts", 0))
+    if now - prev < gap:
+        print(f"[nashanyanya] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
+        return []
+    state["nn_try_ts"] = now
+
+    pages = max(1, int(c.get("pages", 1)))
+    s = requests.Session(); s.headers.update(BROWSER)
+    out, ok = [], 0
+    for base in urls:
+        base = base.split(";")[0].rstrip("/")
+        city = base.split("/rabota-nyanya/")[-1].split("/")[0]
+        for p in range(1, pages + 1):
+            u = base if p == 1 else f"{base};page={p}"
+            try:
+                r = s.get(u, timeout=30)
+                if r.status_code != 200:
+                    print(f"[nashanyanya] {r.status_code} {u}"); break
+                got = _nn_parse(r.text, city, now)
+                if got is None:
+                    t = re.search(r"<title>(.*?)</title>", r.text, re.S)
+                    print(f"[nashanyanya] 200, карточки не найдены ({len(r.text)} б, "
+                          f"title={(t.group(1).strip()[:60] if t else None)!r}) {u}")
+                    break
+                print(f"[nashanyanya] {len(got)} карточек {u}")
+                out += got; ok += 1
+                if not got: break
+            except Exception as e:
+                print(f"[nashanyanya] {type(e).__name__}: {str(e)[:100]}"); break
+            time.sleep(1.2)
+    print(f"[nashanyanya] итого {len(out)}, страниц отработало {ok}")
+    return out
 
 # ── xray бинарник ───────────────────────────────────────────────────────
 def _xray_ready():
@@ -109,7 +239,6 @@ def _xray_ready():
         print("[vless] xray не скачался:", type(e).__name__)
         return False
 
-
 # ── Парсер VLESS URL (безопасный, без падений) ──────────────────────────
 def _unbracket(line):
     if "@[" not in line: return line
@@ -119,7 +248,6 @@ def _unbracket(line):
     if ip and all(ch.isdigit() or ch == "." for ch in ip):
         return head + "@" + ip + ":" + rest
     return line
-
 
 def _vless_nodes(src):
     if not src: return []
@@ -183,7 +311,6 @@ def _vless_nodes(src):
     print(f"[vless] vless-строк {total}, кривых {bad}, пригодных {len(nodes)} (приоритетных {len(pref)})")
     return nodes
 
-
 # ── Парсер HTML Авито ───────────────────────────────────────────────────
 def _avito_parse(html, slug, city):
     marker = "window.__initialData__ = "
@@ -213,7 +340,6 @@ def _avito_parse(html, slug, city):
                          text=text[:600], salary=v.get("price") or "",
                          company=company, place=place, ts=int(v.get("time") or 0)))
     return out
-
 
 # ── Авито: ВСЕ ссылки за один прогон через один рабочий туннель ─────────
 def avito(cfg, state):
@@ -350,7 +476,6 @@ def avito(cfg, state):
     print("[avito] ни одна ссылка не отработала, повторим на следующем интервале")
     return []
 
-
 # ── Telegram-чаты через Telethon ────────────────────────────────────────
 async def _tg_run(cfg, state):
     from telethon import TelegramClient
@@ -400,11 +525,9 @@ async def _tg_run(cfg, state):
                 print(f"[tg:{label}] {type(e).__name__}: {e}")
     return out
 
-
 def tg(cfg, state):
     import asyncio
     return asyncio.run(_tg_run(cfg, state))
-
 
 # ── VK ──────────────────────────────────────────────────────────────────
 def vk(cfg, state):
@@ -427,7 +550,6 @@ def vk(cfg, state):
             out.append(_item("vk", f'{owner}_{p["id"]}', t[:90],
                              f'https://vk.com/wall{owner}_{p["id"]}', t, ts=p.get("date", 0)))
     return out
-
 
 # ── Почта: сохранённые поиски ───────────────────────────────────────────
 def mail(cfg, state):
@@ -463,7 +585,6 @@ def mail(cfg, state):
     M.logout()
     return out
 
-
 # ── Универсальный RSS / HTML ────────────────────────────────────────────
 def web(cfg, state):
     out = []
@@ -493,7 +614,6 @@ def web(cfg, state):
             print(f"[web:{f['name']}] {e}")
     return out
 
-
 # ── Приём извне ─────────────────────────────────────────────────────────
 def inbox(cfg, state):
     if not os.path.exists("inbox.json"): return []
@@ -504,11 +624,9 @@ def inbox(cfg, state):
                   d.get("salary", ""), d.get("company", ""), d.get("place", ""), d.get("ts", 0))
             for d in data]
 
-
 # ── hh.ru: HTML-выдача (API без токена закрыт с апреля 2026) ──────────
 HH_IMP = "chrome"
 HH_STATE_RE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
-
 
 def _wait_port(port, timeout=6.0):
     end = time.time() + timeout
@@ -519,7 +637,6 @@ def _wait_port(port, timeout=6.0):
         except OSError:
             time.sleep(0.2)
     return False
-
 
 def _find_vacancies(obj, depth=0):
     """Ищет в JSON список вакансий: список словарей с vacancyId/name под ключом vacancies."""
@@ -537,7 +654,6 @@ def _find_vacancies(obj, depth=0):
             if r: return r
     return None
 
-
 def _hh_comp(c):
     if not isinstance(c, dict) or c.get("noCompensation"): return ""
     lo, hi = c.get("from"), c.get("to")
@@ -547,16 +663,13 @@ def _hh_comp(c):
     if hi: parts.append(f"до {hi}")
     return (" ".join(parts) + " " + cur).strip() if parts else ""
 
-
 def _hh_ts(v):
     t = v.get("publicationTime") or v.get("creationTime") or {}
     if isinstance(t, dict):
         return int(t.get("@timestamp") or 0) or _ts(t.get("$"))
     return _ts(t)
 
-
 _HH_SRC = ""
-
 
 def _hh_state(page):
     m = HH_STATE_RE.search(page)
@@ -565,7 +678,6 @@ def _hh_state(page):
         return json.loads(_html.unescape(m.group(1)))
     except Exception:
         return None
-
 
 def _hh_parse_state(page):
     global _HH_SRC
@@ -591,7 +703,6 @@ def _hh_parse_state(page):
                          (v.get("area") or {}).get("name", ""), _hh_ts(v)))
     return out
 
-
 def _find_str(obj, key, minlen=40, depth=0):
     if depth > 8: return None
     if isinstance(obj, dict):
@@ -606,7 +717,6 @@ def _find_str(obj, key, minlen=40, depth=0):
             if r: return r
     return None
 
-
 def _hh_description(vid):
     """Описание со страницы вакансии: JSON-состояние, запасной вариант — вёрстка."""
     r = _hh_get(f"https://hh.ru/vacancy/{vid}", None, 25)
@@ -617,7 +727,6 @@ def _hh_description(vid):
         return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", d))).strip()
     e = BeautifulSoup(r.text, "html.parser").select_one('[data-qa="vacancy-description"]')
     return e.get_text(" ", strip=True) if e else None
-
 
 def _hh_parse_cards(page):
     soup = BeautifulSoup(page, "html.parser")
@@ -641,11 +750,9 @@ def _hh_parse_cards(page):
                          tx('[data-qa="vacancy-serp__vacancy-address"]'), 0))
     return out
 
-
 def _hh_parse(page):
     r = _hh_parse_state(page)
     return r if r is not None else _hh_parse_cards(page)
-
 
 def _hh_get(url, proxies=None, timeout=30):
     from curl_cffi import requests as cq
@@ -654,7 +761,6 @@ def _hh_get(url, proxies=None, timeout=30):
     cookies = os.environ.get("HH_COOKIES")
     if cookies: s.headers.update({"Cookie": cookies})
     return s.get(url, timeout=timeout, proxies=proxies)
-
 
 def _hh_try(url, label, proxies=None):
     """-> список вакансий или None (причина в логе)."""
@@ -673,7 +779,6 @@ def _hh_try(url, label, proxies=None):
         print(f"[hh] {label}: 200, но выдача не разобрана (html {len(r.text)} б, "
               f"title={(t.group(1).strip()[:60] if t else None)!r}, капча={cap})")
     return out
-
 
 def _hh_fill_text(items, cfg, state, limit=12):
     """Описание тянем только для ещё не отправленных вакансий, подходящих по теме."""
@@ -703,7 +808,6 @@ def _hh_fill_text(items, cfg, state, limit=12):
             if fail >= 2: break
         time.sleep(1)
     if todo: print(f"[hh] описаний: {got} из {min(len(todo), limit)}")
-
 
 def hh(cfg, state):
     c = cfg["sources"].get("hh") or {}
