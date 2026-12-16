@@ -9,7 +9,7 @@ on:
         required: false
         default: "manual"
       only_source:
-        description: "pomogatel|nashanyanya|avito|hh|tg|vk|mail|web|inbox, пусто = все"
+        description: "pomogatel|nashanyanya|washanyanya|avito|hh|tg|vk|mail|web|inbox"
         required: false
         default: ""
       debug_cards:
