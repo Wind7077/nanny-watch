@@ -1,9 +1,23 @@
 name: watch
+run-name: "watch · ${{ inputs.trigger || 'schedule' }}"
+
 on:
-  schedule: [{cron: "*/20 * * * *"}]
   workflow_dispatch:
+    inputs:
+      trigger:
+        description: "кто запустил"
+        required: false
+        default: "manual"
+      only_source:
+        description: "pomogatel|nashanyanya|avito|hh|tg|vk|mail|web|inbox, пусто = все"
+        required: false
+        default: ""
+  schedule:
+    - cron: "37 */3 * * *"
+
 concurrency: {group: nanny-watch, cancel-in-progress: false}
 permissions: {contents: write}
+
 jobs:
   watch:
     runs-on: ubuntu-latest
@@ -15,6 +29,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python main.py
         env:
+          ONLY_SOURCE:  ${{ inputs.only_source }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID:   ${{ secrets.TG_CHAT_ID }}
           IMAP_USER:    ${{ secrets.IMAP_USER }}
@@ -36,3 +51,12 @@ jobs:
             git commit -m "state [skip ci]"
             git pull --rebase --autostash && git push
           }
+      - name: alert on failure
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID:   ${{ secrets.TG_CHAT_ID }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TG_CHAT_ID%%,*}" \
+            -d text="nanny-watch упал: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
