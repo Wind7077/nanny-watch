@@ -90,10 +90,39 @@ def pomogatel(cfg, state):
 # ── НашаНяня.ру ─────────────────────────────────────────────────────────
 NN_MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+NN_NOISE = ["script", "style", "noscript", "svg", "iframe", "template"]
+NN_HIDE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
+
+def _flex(word):
+    """'км от вас' -> регэксп, терпимый к разрядке: 'к м о т в а с'."""
+    return r"\s*".join(re.escape(c) for c in word if not c.isspace())
+
+def _glue(s):
+    """Склеивает разрядку: 'К р а с н о д а р' -> 'Краснодар'.
+    Срабатывает только на 4+ односимвольных токенах подряд,
+    поэтому обычную речь ('и в саду') не портит."""
+    return re.sub(r"(?:[^\s•·]\s){3,}[^\s•·](?!\S)",
+                  lambda m: m.group(0).replace(" ", ""), s)
+
+def _spaced(s):
+    t = s.split()
+    return len(t) >= 12 and sum(1 for x in t if len(x) == 1) / len(t) > 0.6
+
+def _nn_raw(el):
+    # separator="" — не вставляем пробел между посимвольными span;
+    # strip=False — сохраняем настоящие пробельные узлы между словами
+    return re.sub(r"\s+", " ", el.get_text("", strip=False)).strip()
+
+def _nn_clean(card):
+    for t in card.find_all(NN_NOISE): t.decompose()
+    for t in card.find_all(attrs={"aria-hidden": "true"}): t.decompose()
+    for t in card.find_all(attrs={"hidden": True}): t.decompose()
+    for t in card.find_all(style=NN_HIDE): t.decompose()
+    return card
 
 def _nn_ts(frag, now):
-    """'Сейчас' / '19 Nov' / '31 Oct' -> unix. Год додумываем по текущей дате."""
-    t = (frag or "").lower()
+    """'Сейчас' / '19 Nov' / '1 9 N o v' -> unix. Год додумываем по текущей дате."""
+    t = _glue(frag or "").lower()
     if "сейчас" in t or "сегодня" in t: return now
     if "вчера" in t: return now - 86400
     m = re.search(r"(\d{1,2})\s*([a-zа-я]{3})", t)
@@ -117,7 +146,7 @@ def _nn_card(a, rx):
                for m in [rx.search(x["href"])] if m}
         if len(ids) > 1: break
         best, node = p, p
-        t = p.get_text(" ", strip=True)
+        t = _nn_raw(p)
         if "вакансия от" in t.lower() and len(t) > 200: break
     return best
 
@@ -127,52 +156,84 @@ def _nn_parse(page, city, now):
     anchors = [a for a in soup.find_all("a", href=True) if rx.search(a["href"])]
     if not anchors: return None
 
-    out, done = [], set()
+    out, done, warned = [], set(), 0
     for a in anchors:
         vid = rx.search(a["href"]).group(1)
         if vid in done: continue
-        card = _nn_card(a, rx)
-        txt = " ".join(card.get_text(" ", strip=True).split())
+        card = _nn_clean(_nn_card(a, rx))
+        txt = _nn_raw(card)
         if len(txt) < 60: continue
         done.add(vid)
 
+        # ── заголовок ──
         title = ""
         h = card.find(["h2", "h3", "h4"])
         if h and len(h.get_text(strip=True)) > 8:
-            title = h.get_text(" ", strip=True)
+            title = _nn_raw(h)
         if not title:
-            cands = [x.get_text(" ", strip=True) for x in card.find_all("a", href=True)
+            cands = [_nn_raw(x) for x in card.find_all("a", href=True)
                      if rx.search(x["href"]) and rx.search(x["href"]).group(1) == vid]
             title = max(cands, key=len) if cands else txt[:80]
+        title = _glue(title)
 
-        m = re.search(r"(?:от|до)?\s*\d[\d\s]*₽(?:\s*/\s*[а-яё]+)?", txt, re.I)
+        glued = _glue(txt)          # вариант для поиска полей
+        hay = txt + " " + glued     # ищем и в обычном, и в склеенном
+
+        # ── оплата ──
+        m = re.search(r"(?:от|до)?\s*\d[\d\s]*₽(?:\s*/\s*[а-яё]+)?", hay, re.I)
         salary = " ".join(m.group(0).split()) if m else ""
 
-        m = re.search(r"([А-ЯЁ][А-Яа-яЁё\s,\-]{2,60}?)\s*(?:•\s*)?\d+\s*км\s*от\s*вас", txt)
-        place = m.group(1).strip(" ,") if m else ""
-        if not place:
-            m = re.search(r"(Краснодар(?:,\s*[А-Яа-яЁё\s]{3,30}округ)?)", txt)
-            place = m.group(1).strip() if m else "Краснодар"
+        # ── место: отрезок до маркера расстояния ──
+        place = ""
+        for src in (txt, glued):
+            m = re.search(_flex("км от вас"), src, re.I)
+            if not m: continue
+            head = src[:m.start()]
+            if title and title in head:
+                head = head.rsplit(title, 1)[-1]
+            head = re.sub(r"[\d\s•·]+$", "", head)
+            place = _glue(head).strip(" ,•·")
+            if place: break
+        if not place or len(place) > 70:
+            m = re.search(_flex("Краснодар") + r"[\s,]*" +
+                          r"(?:[А-Яа-яЁё\s]{0,25}?" + _flex("округ") + r")?", hay, re.I)
+            place = _glue(m.group(0)).strip(" ,") if m else "Краснодар"
 
-        m = re.search(r"Вакансия от:\s*(.{2,60}?)\s*(?:•|На сайте|$)", txt)
-        company = m.group(1).strip() if m else "Частное лицо"
+        # ── работодатель ──
+        m = re.search(r"Вакансия от:\s*([^\n]{2,80})", hay)
+        company = ""
+        if m:
+            company = re.split(r"\s*(?:•|·|Подробнее|На сайте)\s*", m.group(1))[0]
+            company = _glue(company).strip(" ,")[:50]
+        if not company:
+            company = "Частное лицо"
 
-        m = re.search(r"На сайте:\s*(.{0,14})", txt)
+        # ── дата ──
+        m = re.search(r"На сайте:\s*(.{0,16})", hay)
         ts = _nn_ts(m.group(1) if m else "", now)
 
+        # ── занятость ──
         work = " ".join(x for x in (
-            "Полная" if "Полная" in txt else "",
-            "Частичная" if "Частичная" in txt else "",
-            "С проживанием" if "С проживанием" in txt else
-            ("Без проживания" if "Без проживания" in txt else "")) if x)
+            "Полная" if re.search(_flex("Полная"), hay, re.I) else "",
+            "Частичная" if re.search(_flex("Частичная"), hay, re.I) else "",
+            "С проживанием" if re.search(_flex("С проживанием"), hay, re.I) else
+            ("Без проживания" if re.search(_flex("Без проживания"), hay, re.I) else "")) if x)
 
+        # ── описание ──
         body = txt
-        for junk in (title, place, salary, "На карте", "Карта", "Подробнее",
-                     "Вакансия от:", company, "Расписание"):
-            body = body.replace(junk, " ")
+        for junk in (title, place, salary, company, "На карте", "Карта",
+                     "Подробнее", "Вакансия от:", "Расписание"):
+            if junk: body = body.replace(junk, " ")
+        body = re.sub(_flex("На карте") + r"\s*" + _flex("Карта"), " ", body, flags=re.I)
         body = re.sub(r"На сайте:.*?(?=\s|$)", " ", body)
-        body = re.sub(r"\d+\s*км от вас", " ", body)
-        body = " ".join(body.split())
+        body = re.sub(r"\d+\s*" + _flex("км от вас"), " ", body, flags=re.I)
+        body = re.sub(r"\s+", " ", body).strip()
+
+        if _spaced(body):
+            body = _glue(body)
+            if warned < 3:
+                print(f"[nashanyanya] разрядка в описании {vid}, склеил")
+                warned += 1
 
         out.append(_item("nashanyanya", vid, title,
                          f"https://nashanyanya.ru/rabota-nyanya/{city}/{vid}",
@@ -210,9 +271,12 @@ def nashanyanya(cfg, state):
                     print(f"[nashanyanya] {r.status_code} {u}"); break
                 got = _nn_parse(r.text, city, now)
                 if got is None:
-                    t = re.search(r"<title>(.*?)</title>", r.text, re.S)
-                    print(f"[nashanyanya] 200, карточки не найдены ({len(r.text)} б, "
-                          f"title={(t.group(1).strip()[:60] if t else None)!r}) {u}")
+                    if p > 1:
+                        print(f"[nashanyanya] страница {p} пустая, конец списка {base}")
+                    else:
+                        t = re.search(r"<title>(.*?)</title>", r.text, re.S)
+                        print(f"[nashanyanya] 200, карточки не найдены ({len(r.text)} б, "
+                              f"title={(t.group(1).strip()[:60] if t else None)!r}) {u}")
                     break
                 print(f"[nashanyanya] {len(got)} карточек {u}")
                 out += got; ok += 1
