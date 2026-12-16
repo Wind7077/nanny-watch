@@ -21,7 +21,7 @@ boost:
               "фестивальн", "юбилейн", "славянск", "черемушк", "ипподром",
               "горгаз", "красная площадь", "немецкая деревня", "сады калинина",
               "старый центр", "российская", "аврора", "прикубанск",
-              "карасунск", "елизаветинск"]
+              "карасунск", "елизаветинск", "центральный"]
   plus: ["краснодар", "москва", "от частного лица", "частное лицо", "семья",
          "без проживания", "будни", "неполный день", "садик", "дошкольн",
          "опыт работы няней", "с опытом", "медицинское образование",
@@ -42,6 +42,15 @@ sources:
       - "https://pomogatel.ru/vakansii/nyanya/krasnodar/v_rajone_gmr/"
       - "https://pomogatel.ru/vakansii/nyanya/moskva/"
       - "https://pomogatel.ru/krasnodar/vakansii-guvernantki/"
+
+  nashanyanya:
+    enabled: true
+    min_gap_min: 5
+    pages: 2
+    urls:
+      - "https://nashanyanya.ru/rabota-nyanya/krasnodar"
+      - "https://nashanyanya.ru/rabota-nyanya/krasnodar/vakansii-guvernantki"
+      - "https://nashanyanya.ru/rabota-nyanya/krasnodar/vakansii-avtonyanya"
 
   avito:
     enabled: true
