@@ -57,6 +57,15 @@ sources:
       - "https://nashanyanya.ru/rabota-nyanya/krasnodar/vakansii-guvernantki"
       - "https://nashanyanya.ru/rabota-nyanya/krasnodar/vakansii-avtonyanya"
 
+  washanyanya:
+    enabled: true
+    min_gap_min: 5
+    pages: 1
+    allow_geo: ["москва", "московская обл", "мск",
+                "краснодар", "новая адыгея", "яблоновский"]
+    urls:
+      - "https://t.me/s/washanyanya"
+
   avito:
     enabled: true
     min_gap_min: 3
