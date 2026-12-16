@@ -130,6 +130,11 @@ def main():
 
     try:
         only = os.environ.get("ONLY_SOURCE")
+        if only:
+            # ручной прогон одного источника — всегда принудительно, без троттлинга
+            for k in ("nn_try_ts", "avito_try_ts", "hh_try_ts"):
+                state.pop(k, None)
+            print(f"[probe] только {only}, троттлинг сброшен")
         items = []
         source_list = [only] if only else SOURCES
         for n in source_list:
@@ -146,6 +151,13 @@ def main():
             k = key(i)
             if k in uniq: dupes += 1
             else: uniq[k] = i
+
+        dbg = int(os.environ.get("DEBUG_CARDS") or 0)
+        if dbg:
+            for i in list(uniq.values())[:dbg]:
+                print("=" * 60)
+                print(card(i))
+            print("=" * 60)
 
         fresh, why, words, already, dropped = [], {}, {}, 0, []
         for k, i in uniq.items():
