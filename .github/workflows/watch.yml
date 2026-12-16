@@ -12,6 +12,10 @@ on:
         description: "pomogatel|nashanyanya|avito|hh|tg|vk|mail|web|inbox, пусто = все"
         required: false
         default: ""
+      debug_cards:
+        description: "показать N карточек в логе (0 = нет)"
+        required: false
+        default: "0"
   schedule:
     - cron: "37 */3 * * *"
 
@@ -30,6 +34,7 @@ jobs:
       - run: python main.py
         env:
           ONLY_SOURCE:  ${{ inputs.only_source }}
+          DEBUG_CARDS:  ${{ inputs.debug_cards }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID:   ${{ secrets.TG_CHAT_ID }}
           IMAP_USER:    ${{ secrets.IMAP_USER }}
