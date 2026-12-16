@@ -98,9 +98,7 @@ def _flex(word):
     return r"\s*".join(re.escape(c) for c in word if not c.isspace())
 
 def _glue(s):
-    """Склеивает разрядку: 'К р а с н о д а р' -> 'Краснодар'.
-    Срабатывает только на 4+ односимвольных токенах подряд,
-    поэтому обычную речь ('и в саду') не портит."""
+    """Склеивает разрядку: 'К р а с н о д а р' -> 'Краснодар'."""
     return re.sub(r"(?:[^\s•·]\s){3,}[^\s•·](?!\S)",
                   lambda m: m.group(0).replace(" ", ""), s)
 
@@ -109,8 +107,6 @@ def _spaced(s):
     return len(t) >= 12 and sum(1 for x in t if len(x) == 1) / len(t) > 0.6
 
 def _nn_raw(el):
-    # separator="" — не вставляем пробел между посимвольными span;
-    # strip=False — сохраняем настоящие пробельные узлы между словами
     return re.sub(r"\s+", " ", el.get_text("", strip=False)).strip()
 
 def _nn_clean(card):
@@ -121,7 +117,6 @@ def _nn_clean(card):
     return card
 
 def _nn_ts(frag, now):
-    """'Сейчас' / '19 Nov' / '1 9 N o v' -> unix. Год додумываем по текущей дате."""
     t = _glue(frag or "").lower()
     if "сейчас" in t or "сегодня" in t: return now
     if "вчера" in t: return now - 86400
@@ -137,7 +132,6 @@ def _nn_ts(frag, now):
         return 0
 
 def _nn_card(a, rx):
-    """Поднимаемся от ссылки вверх, пока в контейнере ровно одна вакансия."""
     node, best = a, a
     for _ in range(8):
         p = node.parent
@@ -165,7 +159,6 @@ def _nn_parse(page, city, now):
         if len(txt) < 60: continue
         done.add(vid)
 
-        # ── заголовок ──
         title = ""
         h = card.find(["h2", "h3", "h4"])
         if h and len(h.get_text(strip=True)) > 8:
@@ -176,14 +169,12 @@ def _nn_parse(page, city, now):
             title = max(cands, key=len) if cands else txt[:80]
         title = _glue(title)
 
-        glued = _glue(txt)          # вариант для поиска полей
-        hay = txt + " " + glued     # ищем и в обычном, и в склеенном
+        glued = _glue(txt)
+        hay = txt + " " + glued
 
-        # ── оплата ──
         m = re.search(r"(?:от|до)?\s*\d[\d\s]*₽(?:\s*/\s*[а-яё]+)?", hay, re.I)
         salary = " ".join(m.group(0).split()) if m else ""
 
-        # ── место: отрезок до маркера расстояния ──
         place = ""
         for src in (txt, glued):
             m = re.search(_flex("км от вас"), src, re.I)
@@ -199,7 +190,6 @@ def _nn_parse(page, city, now):
                           r"(?:[А-Яа-яЁё\s]{0,25}?" + _flex("округ") + r")?", hay, re.I)
             place = _glue(m.group(0)).strip(" ,") if m else "Краснодар"
 
-        # ── работодатель ──
         m = re.search(r"Вакансия от:\s*([^\n]{2,80})", hay)
         company = ""
         if m:
@@ -208,18 +198,15 @@ def _nn_parse(page, city, now):
         if not company:
             company = "Частное лицо"
 
-        # ── дата ──
         m = re.search(r"На сайте:\s*(.{0,16})", hay)
         ts = _nn_ts(m.group(1) if m else "", now)
 
-        # ── занятость ──
         work = " ".join(x for x in (
             "Полная" if re.search(_flex("Полная"), hay, re.I) else "",
             "Частичная" if re.search(_flex("Частичная"), hay, re.I) else "",
             "С проживанием" if re.search(_flex("С проживанием"), hay, re.I) else
             ("Без проживания" if re.search(_flex("Без проживания"), hay, re.I) else "")) if x)
 
-        # ── описание ──
         body = txt
         for junk in (title, place, salary, company, "На карте", "Карта",
                      "Подробнее", "Вакансия от:", "Расписание"):
@@ -285,6 +272,166 @@ def nashanyanya(cfg, state):
                 print(f"[nashanyanya] {type(e).__name__}: {str(e)[:100]}"); break
             time.sleep(1.2)
     print(f"[nashanyanya] итого {len(out)}, страниц отработало {ok}")
+    return out
+
+# ── Ваша Няня: публичный Telegram-канал через t.me/s/ (без авторизации) ──
+WA_SKIP = ("вакансия для няни", "ищем няню", "новая вакансия", "срочная вакансия",
+           "агентство", "официальная вакансия")
+WA_DECOR = re.compile(r"[^\w\s«»\"'(),.:;!?/+\-–—%№₽$€]", re.U)
+
+def _wa_clean(s):
+    return " ".join(WA_DECOR.sub(" ", s or "").split())
+
+def _wa_node_text(node):
+    # Telegram кладёт переносы в <br>: без замены get_text склеит всё в одну строку
+    for br in node.find_all("br"):
+        br.replace_with("\n")
+    for blk in node.find_all(["div", "p", "li", "blockquote"]):
+        blk.append("\n")
+    return node.get_text("", strip=False)
+
+def _wa_lines(raw):
+    raw = re.sub(r"[ \t\u00a0]+", " ", raw)
+    return [l.strip() for l in raw.splitlines() if l.strip()]
+
+def _wa_field(txt, label):
+    m = re.search(label + r":\s*([^\n]{1,90})", txt, re.I)
+    return _wa_clean(m.group(1)) if m else ""
+
+def _wa_title(lines):
+    for i, l in enumerate(lines):
+        low = l.lower()
+        if "официальная вакансия" in low or "агентство" in low:
+            for nxt in lines[i + 1:i + 5]:
+                if not any(k in nxt.lower() for k in WA_SKIP):
+                    return _wa_clean(nxt)[:180]
+    for l in lines:
+        if len(l) > 8 and not any(k in l.lower() for k in WA_SKIP):
+            return _wa_clean(l)[:180]
+    return _wa_clean(lines[0] if lines else "")[:180]
+
+def _wa_geo(lines, txt):
+    """Гео-зона: шапка поста + хештеги. Тело не берём, чтобы не поймать
+    упоминание Москвы в требованиях к вакансии из другого города."""
+    head = " ".join(lines[:8])
+    tags = " ".join(re.findall(r"#([A-Za-zА-Яа-яЁё0-9_]+)", txt))
+    return (head + " " + tags).lower().replace("ё", "е")
+
+def _wa_place(lines):
+    for l in lines[:8]:
+        m = re.match(r"^[^\w]{0,6}\s*([А-ЯЁ][А-Яа-яЁё\- ]{2,30},\s*[^\n]{2,60})$", l)
+        if m: return _wa_clean(m.group(1))
+    return ""
+
+def _wa_parse(page, allow):
+    soup = BeautifulSoup(page, "html.parser")
+    nodes = soup.select("div.tgme_widget_message[data-post]") or soup.select("[data-post]")
+    if not nodes: return None
+
+    out, skipped, ids = [], 0, []
+    for nd in nodes:
+        post = nd.get("data-post") or ""
+        if "/" not in post: continue
+        chan, mid = post.rsplit("/", 1)
+        if not mid.isdigit(): continue
+        ids.append(int(mid))
+
+        body = nd.select_one(".tgme_widget_message_text") or nd
+        lines = _wa_lines(_wa_node_text(body))
+        if not lines: continue
+        txt = "\n".join(lines)
+
+        geo = _wa_geo(lines, txt)
+        if allow and not any(p in geo for p in allow):
+            skipped += 1
+            continue
+
+        m = re.search(r"ID заявки:\s*(\d+)", txt, re.I)
+        zid = m.group(1) if m else ""
+
+        title = _wa_title(lines)
+        pay = _wa_field(txt, "Оплата")
+        income = _wa_field(txt, "Доход в месяц")
+        comm = _wa_field(txt, "Комиссия агентству")
+        if not comm and "без комиссии" in txt.lower(): comm = "без комиссии"
+        sched = _wa_field(txt, "График")
+        mgr = _wa_field(txt, "Менеджер")
+        ph = re.search(r"\+7\d{10}", txt)
+        phone = ph.group(0) if ph else ""
+        place = _wa_place(lines) or chan
+        salary = " · ".join(x for x in (pay, income) if x)
+
+        t = nd.select_one("time[datetime]")
+        ts = _ts(t.get("datetime")) if t else 0
+
+        desc = ""
+        for l in sorted(lines, key=len, reverse=True):
+            if len(l) < 60: break
+            low = l.lower()
+            if any(k in low for k in ("обязанности", "требования", "менеджер",
+                                      "http", "#", "оплата", "график", "id заявки")):
+                continue
+            desc = _wa_clean(l)
+            break
+
+        # контакты и номер заявки — в начало, иначе обрежутся лимитом 600 символов
+        parts = [f"График: {sched}" if sched else "",
+                 f"Комиссия: {comm}" if comm else "",
+                 f"Менеджер: {mgr}" if mgr else "",
+                 phone,
+                 f"ID заявки: {zid}" if zid else "",
+                 desc[:220]]
+
+        out.append(_item("washanyanya", zid or f"{chan}_{mid}", title,
+                         f"https://t.me/{chan}/{mid}",
+                         text=" · ".join(p for p in parts if p)[:600],
+                         salary=salary[:120],
+                         company="Агентство Ваша Няня" + (f" · {mgr}" if mgr else ""),
+                         place=place, ts=ts))
+
+    print(f"[washanyanya] постов {len(nodes)}, не по гео {skipped}, принято {len(out)}")
+    return out, (min(ids) if ids else 0)
+
+def washanyanya(cfg, state):
+    c = cfg["sources"].get("washanyanya") or {}
+    if not c.get("enabled"):
+        print("[washanyanya] выключен в конфиге"); return []
+    urls = c.get("urls") or ["https://t.me/s/washanyanya"]
+
+    now = int(time.time())
+    gap = int(c.get("min_gap_min", 5)) * 60
+    prev = int(state.get("wa_try_ts", 0))
+    if now - prev < gap:
+        print(f"[washanyanya] интервал: следующий заход через {(gap - (now - prev)) // 60} мин")
+        return []
+    state["wa_try_ts"] = now
+
+    allow = [str(p).lower().replace("ё", "е") for p in (c.get("allow_geo") or [])]
+    pages = max(1, int(c.get("pages", 1)))
+    s = requests.Session(); s.headers.update(BROWSER)
+    out, ok = [], 0
+    for base in urls:
+        base = base.rstrip("/")
+        url = base
+        for p in range(pages):
+            try:
+                r = s.get(url, timeout=30)
+                if r.status_code != 200:
+                    print(f"[washanyanya] {r.status_code} {url}"); break
+                got = _wa_parse(r.text, allow)
+                if got is None:
+                    t = re.search(r"<title>(.*?)</title>", r.text, re.S)
+                    print(f"[washanyanya] 200, посты не найдены ({len(r.text)} б, "
+                          f"title={(t.group(1).strip()[:60] if t else None)!r}) {url}")
+                    break
+                items, min_id = got
+                out += items; ok += 1
+                if not min_id or p + 1 >= pages: break
+                url = f"{base}?before={min_id}"
+            except Exception as e:
+                print(f"[washanyanya] {type(e).__name__}: {str(e)[:100]}"); break
+            time.sleep(1.2)
+    print(f"[washanyanya] итого {len(out)}, страниц отработало {ok}")
     return out
 
 # ── xray бинарник ───────────────────────────────────────────────────────
@@ -703,7 +850,6 @@ def _wait_port(port, timeout=6.0):
     return False
 
 def _find_vacancies(obj, depth=0):
-    """Ищет в JSON список вакансий: список словарей с vacancyId/name под ключом vacancies."""
     if depth > 6: return None
     if isinstance(obj, dict):
         v = obj.get("vacancies")
@@ -782,7 +928,6 @@ def _find_str(obj, key, minlen=40, depth=0):
     return None
 
 def _hh_description(vid):
-    """Описание со страницы вакансии: JSON-состояние, запасной вариант — вёрстка."""
     r = _hh_get(f"https://hh.ru/vacancy/{vid}", None, 25)
     if r.status_code != 200: return None
     data = _hh_state(r.text)
@@ -827,7 +972,6 @@ def _hh_get(url, proxies=None, timeout=30):
     return s.get(url, timeout=timeout, proxies=proxies)
 
 def _hh_try(url, label, proxies=None):
-    """-> список вакансий или None (причина в логе)."""
     try:
         r = _hh_get(url, proxies)
     except Exception as e:
@@ -845,7 +989,6 @@ def _hh_try(url, label, proxies=None):
     return out
 
 def _hh_fill_text(items, cfg, state, limit=12):
-    """Описание тянем только для ещё не отправленных вакансий, подходящих по теме."""
     seen = state.get("seen") or {}
     inc = [k.lower().replace("ё", "е") for k in (cfg.get("filters") or {}).get("include_any", [])]
     todo, ids = [], set()
@@ -915,7 +1058,7 @@ def hh(cfg, state):
             new = [i for i in items if i["id"] not in ids]
             print(f"[hh] {q} стр.{p}: {len(items)} всего, {len(new)} новых "
                   f"[{_HH_SRC or 'cards'}] ids={[i['id'] for i in new[:3]]}")
-            if not new: break          # hh проигнорировал page или выдача кончилась
+            if not new: break
             ids.update(i["id"] for i in new)
             out += new
             if p + 1 < max_pages: time.sleep(1)
