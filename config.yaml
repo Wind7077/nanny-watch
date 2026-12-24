@@ -71,7 +71,7 @@ sources:
     min_gap_min: 3
     vless_enabled: true
     vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
-    vless_tries: 35
+    vless_tries: 100
     urls:
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%BD%D1%8F%D0%BD%D1%8F&s=104&localPriority=1"
       - "https://www.avito.ru/krasnodar/vakansii?q=%D0%B3%D1%83%D0%B2%D0%B5%D1%80%D0%BD%D0%B0%D0%BD%D1%82%D0%BA%D0%B0&s=104&localPriority=1"
