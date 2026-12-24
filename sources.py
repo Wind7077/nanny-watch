@@ -1,4 +1,4 @@
-import os, re, io, json, time, socket, zipfile, hashlib, imaplib, email, subprocess
+import os, re, io, json, time, socket, zipfile, hashlib, imaplib, email, subprocess, tempfile
 import html as _html
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -653,11 +653,12 @@ def avito(cfg, state):
         if node["key"] in tried: continue
         tried.add(node["key"])
         proc = None
+        xray_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
         try:
             with open("xr/c.json", "w") as f: json.dump(node["conf"], f)
             proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if not _wait_port(10808):
+                                    stdout=xray_log, stderr=subprocess.STDOUT, text=True)
+            if not _wait_port(10808, proc, xray_log):
                 print(f"[vless] {node['key']} порт не поднялся")
                 continue
             try:
@@ -675,10 +676,15 @@ def avito(cfg, state):
         except Exception as e:
             print(f"[vless] {node['key']}: {type(e).__name__}")
         finally:
-            if proc:
-                proc.terminate()
-                try: proc.wait(timeout=5)
-                except Exception: proc.kill()
+            try:
+                if proc:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            finally:
+                xray_log.close()
         time.sleep(0.5)
 
     state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
@@ -837,14 +843,34 @@ def inbox(cfg, state):
 HH_IMP = "chrome"
 HH_STATE_RE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
 
-def _wait_port(port, timeout=6.0):
+def _xray_startup_log(log):
+    log.flush()
+    log.seek(0)
+    lines = log.read().splitlines()[-12:]
+    if not lines:
+        return
+    details = "\n".join(lines)
+    details = re.sub(
+        r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+        "[redacted-id]",
+        details,
+    )
+    print(f"[xray] вывод при запуске:\n{details[:2000]}")
+
+def _wait_port(port, proc, log, timeout=6.0):
     end = time.time() + timeout
     while time.time() < end:
+        if proc.poll() is not None:
+            print(f"[xray] процесс завершился до открытия порта (код {proc.returncode})")
+            _xray_startup_log(log)
+            return False
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return True
         except OSError:
             time.sleep(0.2)
+    print(f"[xray] порт {port} не открылся за {timeout:g} с")
+    _xray_startup_log(log)
     return False
 
 def _find_vacancies(obj, depth=0):
@@ -1081,12 +1107,13 @@ def hh(cfg, state):
 
     for node in nodes[:tries]:
         proc = None
+        xray_log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
         try:
             with open("xr/c.json", "w") as f:
                 json.dump(node["conf"], f)
             proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if not _wait_port(10808):
+                                    stdout=xray_log, stderr=subprocess.STDOUT, text=True)
+            if not _wait_port(10808, proc, xray_log):
                 continue
             for q in list(pending):
                 items = _hh_try(url_for(q), f"{q} через {node['key']}", proxies)
@@ -1102,10 +1129,15 @@ def hh(cfg, state):
         except Exception as e:
             print(f"[hh] узел {node['key']}: {type(e).__name__}: {str(e)[:100]}")
         finally:
-            if proc:
-                proc.terminate()
-                try: proc.wait(timeout=5)
-                except Exception: proc.kill()
+            try:
+                if proc:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            finally:
+                xray_log.close()
         if not pending or state.get("hh_node") == node["key"]:
             break
 
