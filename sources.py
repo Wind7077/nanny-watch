@@ -503,9 +503,9 @@ def _vless_nodes(src):
                     "inbounds": [{"listen": "127.0.0.1", "port": 10808,
                                   "protocol": "socks", "settings": {"udp": False}}],
                     "outbounds": [{"protocol": "vless",
-                        "settings": {"vnext": [{"address": host, "port": port,
-                            "users": [{"id": unquote(u.username or ""), "encryption": "none",
-                                       "flow": q.get("flow", "")}]}]},
+                        "settings": {"address": host, "port": port,
+                                     "id": unquote(u.username or ""),
+                                     "encryption": "none", "flow": q.get("flow", "")},
                         "streamSettings": stream}]}
             node = {"key": str(host) + ":" + str(port), "label": label[:36], "conf": conf}
             low = label.lower()

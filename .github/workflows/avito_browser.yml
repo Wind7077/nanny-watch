@@ -49,9 +49,9 @@ jobs:
                      "inbounds": [{"listen": "127.0.0.1", "port": 10808,
                                    "protocol": "socks", "settings": {"udp": False}}],
                      "outbounds": [{"protocol": "vless",
-                         "settings": {"vnext": [{"address": u.hostname, "port": u.port or 443,
-                             "users": [{"id": unquote(u.username or ""), "encryption": "none",
-                                        "flow": q.get("flow", "")}]}]},
+                         "settings": {"address": u.hostname, "port": u.port or 443,
+                                      "id": unquote(u.username or ""),
+                                      "encryption": "none", "flow": q.get("flow", "")},
                          "streamSettings": stream}]}
               cands.append((label[:38], u.hostname, cfg))
           print("RU-кандидатов:", len(cands))
