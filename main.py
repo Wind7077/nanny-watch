@@ -10,9 +10,10 @@ SRC_NAME = {"avito": "AVITO", "hh": "HH.RU", "pomogatel": "POMOGATEL.RU",
             "nashanyanya": "НАШАНЯНЯ.РУ", "washanyanya": "ВАША НЯНЯ · TG",
             "superjob": "SUPERJOB", "rabota": "РАБОТА.РУ",
             "zarplata": "ЗАРПЛАТА.РУ", "joblab": "JOBLAB",
+            "sevenhands": "7HANDS",
             "tg": "TELEGRAM", "vk": "VK", "mail": "ПОЧТА", "web": "WEB", "inbox": "INBOX"}
 SOURCES = ["pomogatel", "nashanyanya", "washanyanya", "avito",
-           "superjob", "rabota", "zarplata", "joblab",
+           "superjob", "rabota", "zarplata", "joblab", "sevenhands",
            "tg", "vk", "mail", "web", "inbox", "hh"]
 
 # у канальных источников телефон — это менеджер агентства, а не работодатель:
@@ -142,7 +143,8 @@ def main():
         if only:
             # ручной прогон одного источника — всегда принудительно, без троттлинга
             for k in ("nn_try_ts", "wa_try_ts", "avito_try_ts", "hh_try_ts",
-                      "superjob_try_ts", "rabota_try_ts", "zarplata_try_ts", "joblab_try_ts"):
+                      "superjob_try_ts", "rabota_try_ts", "zarplata_try_ts", "joblab_try_ts",
+                      "sevenhands_try_ts"):
                 state.pop(k, None)
             print(f"[probe] только {only}, троттлинг сброшен")
         items = []

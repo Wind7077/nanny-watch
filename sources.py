@@ -1168,6 +1168,128 @@ def joblab(cfg, state):
         out += got
     return out
 
+def _sevenhands_jsonld(page, base_url):
+    soup = BeautifulSoup(page, "html.parser")
+    out, seen = [], set()
+
+    def visit(obj):
+        if isinstance(obj, list):
+            for value in obj: visit(value)
+        elif isinstance(obj, dict):
+            types = obj.get("@type", [])
+            if isinstance(types, str): types = [types]
+            if any("jobposting" in str(t).lower() for t in types):
+                title = obj.get("title") or obj.get("name") or ""
+                url = urljoin(base_url, obj.get("url") or "")
+                if title and url and url not in seen:
+                    seen.add(url)
+                    ident = obj.get("identifier") or {}
+                    if isinstance(ident, dict): ident = ident.get("value") or ident.get("name") or ""
+                    employer = obj.get("hiringOrganization") or {}
+                    company = employer.get("name", "") if isinstance(employer, dict) else str(employer)
+                    location = obj.get("jobLocation") or {}
+                    if isinstance(location, list): location = location[0] if location else {}
+                    address = location.get("address") or {} if isinstance(location, dict) else {}
+                    place = (address.get("addressLocality") or address.get("addressRegion") or ""
+                             if isinstance(address, dict) else "")
+                    salary = obj.get("baseSalary") or {}
+                    if isinstance(salary, dict):
+                        value = salary.get("value") or {}
+                        if isinstance(value, dict):
+                            salary = _salary({"from": value.get("minValue"),
+                                              "to": value.get("maxValue"),
+                                              "currency": salary.get("currency")})
+                        else:
+                            salary = str(value)
+                    else:
+                        salary = str(salary)
+                    text = BeautifulSoup(str(obj.get("description") or ""), "html.parser").get_text(" ", strip=True)
+                    out.append(_item("sevenhands", ident or hashlib.sha1(url.encode()).hexdigest()[:16],
+                                     title, url, text, salary, company, place,
+                                     _ts(obj.get("datePosted") or obj.get("datePublished"))))
+            for value in obj.values():
+                visit(value)
+
+    for script in soup.select('script[type="application/ld+json"]'):
+        try: visit(json.loads(script.string or script.get_text()))
+        except (ValueError, TypeError): continue
+    return out
+
+def _sevenhands_card(anchor, href_re, base_url):
+    node, best = anchor, anchor.parent or anchor
+    for _ in range(7):
+        parent = node.parent
+        if parent is None or parent.name in ("body", "html"): break
+        node = parent
+        classes = set(node.get("class") or [])
+        if "js-catalog-item" in classes or "v21-user-card" in classes:
+            return node
+        links = [a for a in node.find_all("a", href=True)
+                 if href_re.search(urlparse(urljoin(base_url, a["href"])).path)]
+        if len(links) > 1: break
+        text = node.get_text(" ", strip=True)
+        if len(text) >= 35:
+            best = node
+            if len(text) > 1800: break
+    return best
+
+def _sevenhands_parse(page, base_url):
+    out = _sevenhands_jsonld(page, base_url)
+    seen = {item["url"] for item in out}
+    soup = BeautifulSoup(page, "html.parser")
+    href_re = re.compile(r"/(?:krasnodar/)?poisk-raboty/nyanya/\d+(?:/|$)", re.I)
+    for anchor in soup.find_all("a", href=True):
+        url = urljoin(base_url, anchor["href"].split("#")[0])
+        if url in seen or url.rstrip("/") == base_url.rstrip("/"): continue
+        if not href_re.search(urlparse(url).path): continue
+        card = _sevenhands_card(anchor, href_re, base_url)
+        heading = card.select_one("h2.v21-user-card__name, .v21-user-card__name, h2")
+        title = heading.get_text(" ", strip=True) if heading else anchor.get_text(" ", strip=True)
+        title = re.sub(r"^\s*Вакансия:\s*", "", title, flags=re.I)
+        if len(title) < 3 or title.lower() == "подробнее": continue
+        summary = card.select_one(".js-crop-text, .v21-user-card__personal--desc")
+        text = summary.get_text(" ", strip=True) if summary else card.get_text(" ", strip=True)
+        if len(text) < 20: text = title
+        if len(text) > 2000: text = anchor.parent.get_text(" ", strip=True)
+        ident_match = re.search(r"/(\d{4,})(?:/|$)", urlparse(url).path)
+        ident = ident_match.group(1) if ident_match else hashlib.sha1(url.encode()).hexdigest()[:16]
+        salary = ""
+        for caption in card.select(".v21-user-card__caption, .profile-personal__caption"):
+            if "оплата" not in caption.get_text(" ", strip=True).lower(): continue
+            parent = caption.parent
+            data = parent.select_one(".profile-personal__data, strong")
+            if data:
+                salary = data.get_text(" ", strip=True)
+                break
+        if not salary:
+            salary_match = re.search(r"(?:от|до)?\s*\d[\d\s]*(?:₽|руб\.?)(?:\s*/\s*[а-яё]+)?(?:\s*[-–—]\s*\d[\d\s]*(?:₽|руб\.?))?", text, re.I)
+            salary = salary_match.group(0) if salary_match else ""
+        time_el = card.select_one("time[datetime]")
+        ts = _ts(time_el.get("datetime")) if time_el else 0
+        out.append(_item("sevenhands", ident, title, url, text=text[:600],
+                         salary=salary, place="Краснодар", ts=ts))
+        seen.add(url)
+    return out
+
+def sevenhands(cfg, state):
+    c = cfg["sources"].get("sevenhands") or {}
+    if not c.get("enabled"): return []
+    now, key = int(time.time()), "sevenhands_try_ts"
+    gap = int(c.get("min_gap_min", 30)) * 60
+    if now - int(state.get(key, 0)) < gap: return []
+    state[key] = now
+    urls = c.get("urls") or ["https://7hands.com/krasnodar/poisk-raboty/nyanya"]
+    specs = [(url, "GET", url, {}) for url in urls]
+    pages = _board_fetch(specs, c, state, "sevenhands")
+    out = []
+    for key, _, url, _ in specs:
+        r = pages.get(key)
+        if r is None: continue
+        got = _sevenhands_parse(r.text, r.url or url)
+        print(f"[sevenhands] {url}: {len(got)} вакансий")
+        out += got
+    return out
+
 # ── hh.ru: HTML-выдача (API без токена закрыт с апреля 2026) ──────────
 HH_IMP = "chrome"
 HH_STATE_RE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)

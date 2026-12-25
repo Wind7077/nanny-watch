@@ -9,7 +9,7 @@ on:
         required: false
         default: "manual"
       only_source:
-        description: "pomogatel|nashanyanya|washanyanya|avito|superjob|rabota|zarplata|joblab|hh|tg|vk|mail|web|inbox"
+        description: "pomogatel|nashanyanya|washanyanya|avito|superjob|rabota|zarplata|joblab|sevenhands|hh|tg|vk|mail|web|inbox"
         required: false
         default: ""
       debug_cards:

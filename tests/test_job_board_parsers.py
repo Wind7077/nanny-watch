@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import sources
-from sources import _job_board_html, _rabota_item, _zarplata_item
+from sources import _job_board_html, _rabota_item, _sevenhands_parse, _zarplata_item
 
 
 class FakeResponse:
@@ -159,6 +159,73 @@ class JobBoardParserTests(unittest.TestCase):
 
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["source"], "joblab")
+
+    def test_sevenhands_parses_listing_card_and_keeps_linked_job_details(self):
+        page = """
+        <div class="v21-user-card">
+          <h2><a href="/krasnodar/poisk-raboty/nyanya/146356">
+            <span>Вакансия: Няня для девочки 2-х лет</span>
+          </a></h2>
+          <div class="v21-user-card__info-item"><span>Краснодар</span></div>
+          <div class="v21-user-card__stats-entry">
+            <div class="v21-user-card__caption">Оплата:</div>
+            <div class="profile-personal__data"><strong>450 руб/час</strong></div>
+          </div>
+          <div class="v21-user-card__personal--desc">
+            <span class="js-crop-text">Ищем добрую и надёжную няню для девочки 2 года.</span>
+            <a href="/krasnodar/poisk-raboty/nyanya/146356">подробнее</a>
+          </div>
+        </div>
+        """
+        items = _sevenhands_parse(page, "https://7hands.com/krasnodar/poisk-raboty/nyanya")
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "146356")
+        self.assertEqual(items[0]["source"], "sevenhands")
+        self.assertEqual(items[0]["place"], "Краснодар")
+        self.assertEqual(items[0]["salary"], "450 руб/час")
+        self.assertEqual(items[0]["title"], "Няня для девочки 2-х лет")
+        self.assertIn("Ищем добрую и надёжную няню", items[0]["text"])
+
+    def test_sevenhands_parses_jobposting_jsonld(self):
+        page = """
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"JobPosting","identifier":{"value":"abc-1"},
+         "title":"Гувернантка","url":"/vacancy/abc-1",
+         "description":"<p>Работа с ребенком</p>","datePosted":"2026-12-24",
+         "hiringOrganization":{"name":"Семья"},
+         "jobLocation":{"address":{"addressLocality":"Краснодар"}},
+         "baseSalary":{"currency":"RUB","value":{"minValue":80000,"maxValue":100000}}}
+        </script>
+        """
+        items = _sevenhands_parse(page, "https://7hands.com/krasnodar/poisk-raboty/nyanya")
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "abc-1")
+        self.assertEqual(items[0]["url"], "https://7hands.com/vacancy/abc-1")
+        self.assertEqual(items[0]["company"], "Семья")
+        self.assertEqual(items[0]["place"], "Краснодар")
+        self.assertEqual(items[0]["salary"], "80 000–100 000 ₽")
+        self.assertIn("Работа с ребенком", items[0]["text"])
+
+    @patch("sources.requests.request")
+    def test_sevenhands_fetches_configured_search_page(self, request):
+        request.return_value = FakeResponse("""
+        <div class="vacancy-card">
+          <a href="/krasnodar/poisk-raboty/nyanya/45678">Няня</a>
+          <p>Краснодар · Семья ищет няню</p>
+        </div>
+        """)
+        items = sources.sevenhands({"sources": {"sevenhands": {
+            "enabled": True, "min_gap_min": 30,
+            "urls": ["https://7hands.com/krasnodar/poisk-raboty/nyanya"],
+            "vless_enabled": False,
+        }}}, {})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "45678")
+        self.assertEqual(request.call_args.args[1],
+                         "https://7hands.com/krasnodar/poisk-raboty/nyanya")
 
 
 if __name__ == "__main__":
