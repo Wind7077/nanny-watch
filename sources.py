@@ -843,12 +843,22 @@ def inbox(cfg, state):
 def _board_fetch(specs, c, state, source):
     responses, pending = {}, []
 
-    def fetch(spec, proxies=None):
+    def fetch(spec, proxies=None, browser_impersonation=False):
         key, method, url, kwargs = spec
+        client = requests
+        errors = (requests.RequestException,)
+        if browser_impersonation:
+            from curl_cffi import requests as cq
+            client = cq
+            errors = (requests.RequestException, cq.exceptions.RequestException)
         try:
-            r = requests.request(method, url, headers=BROWSER, timeout=18,
-                                 proxies=proxies, **kwargs)
-        except requests.RequestException as e:
+            if browser_impersonation:
+                r = client.request(method, url, headers=BROWSER, timeout=18,
+                                   proxies=proxies, impersonate="chrome", **kwargs)
+            else:
+                r = client.request(method, url, headers=BROWSER, timeout=18,
+                                   proxies=proxies, **kwargs)
+        except errors as e:
             print(f"[{source}] {key}: {type(e).__name__}")
             return None
         if r.status_code != 200:
@@ -872,6 +882,16 @@ def _board_fetch(specs, c, state, source):
         if r is None: pending.append(spec)
         else: responses[spec[0]] = r
 
+    paid = os.environ.get("AVITO_PROXY")
+    if pending and paid:
+        still_pending = []
+        proxies = {"http": paid, "https": paid}
+        for spec in pending:
+            r = fetch(spec, proxies, browser_impersonation=True)
+            if r is None: still_pending.append(spec)
+            else: responses[spec[0]] = r
+        pending = still_pending
+
     if pending and c.get("vless_enabled"):
         nodes = _vless_nodes(c.get("vless_source", ""))
         if nodes and _xray_ready():
@@ -890,13 +910,13 @@ def _board_fetch(specs, c, state, source):
                     if not _wait_port(10808, proc, log):
                         continue
                     first, *rest = pending
-                    r = fetch(first, proxies)
+                    r = fetch(first, proxies, browser_impersonation=True)
                     if r is None: continue
                     responses[first[0]] = r
                     state[f"{source}_node"] = node["key"]
                     still_pending = []
                     for spec in rest:
-                        r = fetch(spec, proxies)
+                        r = fetch(spec, proxies, browser_impersonation=True)
                         if r is None: still_pending.append(spec)
                         else: responses[spec[0]] = r
                     pending = still_pending

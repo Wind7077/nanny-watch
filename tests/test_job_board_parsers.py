@@ -99,6 +99,27 @@ class JobBoardParserTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["source"], "superjob")
 
+    @patch("curl_cffi.requests.request")
+    @patch("sources.requests.request")
+    def test_superjob_retries_blocked_page_through_configured_proxy(self, direct, proxied):
+        direct.return_value = FakeResponse()
+        direct.return_value.status_code = 403
+        proxied.return_value = FakeResponse("""
+        <div data-test="vacancy-item"><a href="/vacancy/13/">Няня</a>
+        <span>Краснодар · 50 000 руб.</span></div>
+        """)
+        with patch.dict("os.environ", {"AVITO_PROXY": "http://proxy.example:8080"}):
+            items = sources.superjob({"sources": {"superjob": {
+                "enabled": True, "min_gap_min": 30, "queries": ["няня"],
+                "allow_geo": ["Краснодар"], "vless_enabled": False,
+            }}}, {})
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "13")
+        self.assertEqual(proxied.call_args.kwargs["impersonate"], "chrome")
+        self.assertEqual(proxied.call_args.kwargs["proxies"]["https"],
+                         "http://proxy.example:8080")
+
     @patch("sources.requests.request")
     def test_rabota_resolves_city_then_fetches_api_results(self, request):
         request.side_effect = [
