@@ -1216,6 +1216,12 @@ def _sevenhands_jsonld(page, base_url):
     return out
 
 def _sevenhands_card(anchor, href_re, base_url):
+    card = anchor.find_parent(
+        lambda tag: tag.name and tag.has_attr("class")
+        and any(name == "v21-user-card" or name == "js-catalog-item"
+                for name in tag.get("class", [])))
+    if card:
+        return card
     node, best = anchor, anchor.parent or anchor
     for _ in range(7):
         parent = node.parent
@@ -1233,12 +1239,64 @@ def _sevenhands_card(anchor, href_re, base_url):
             if len(text) > 1800: break
     return best
 
+def _sevenhands_detail(page):
+    soup = BeautifulSoup(page, "html.parser")
+    title_el = soup.select_one("h1")
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+    title = re.sub(r"^\s*Вакансия:\s*", "", title, flags=re.I)
+
+    profile = soup.select_one("#about_vacancy")
+    description = ""
+    if profile:
+        for entry in profile.select(".v21-profile-personal__entry"):
+            caption = entry.select_one(".v21-profile-personal__caption")
+            if caption and caption.get_text(" ", strip=True).lower() == "подробнее":
+                data = entry.select_one(".v21-profile-personal__text, .profile-personal__data")
+                if data:
+                    description = data.get_text("\n", strip=True)
+                break
+
+    details = []
+    for section in soup.select(".v21-profile-personal"):
+        for entry in section.select(".v21-profile-personal__entry"):
+            caption_el = entry.select_one(".v21-profile-personal__caption, .profile-personal__caption")
+            data_el = entry.select_one(".v21-profile-personal__text, .profile-personal__data")
+            if not caption_el or not data_el: continue
+            caption = " ".join(caption_el.get_text(" ", strip=True).split()).rstrip(":")
+            value = " ".join(data_el.get_text(" ", strip=True).split())
+            if not caption or not value or caption.lower() == "подробнее": continue
+            if value not in [v for _, v in details]:
+                details.append((caption, value))
+
+    salary = ""
+    for caption in soup.select(".v21-user-card__caption, .profile-personal__caption"):
+        if "оплата" not in caption.get_text(" ", strip=True).lower(): continue
+        parent = caption.parent
+        data = parent.select_one(".profile-personal__data, strong")
+        if data:
+            salary = data.get_text(" ", strip=True)
+            break
+
+    place = ""
+    for el in soup.select(".v21-user-card__info-item"):
+        text = el.get_text(" ", strip=True)
+        if "краснодар" in text.lower():
+            place = text
+            break
+
+    text_parts = []
+    if description: text_parts.append(description)
+    text_parts.extend(f"{label}: {value}" for label, value in details
+                      if label.lower() not in ("оплата",))
+    return {"title": title, "text": "\n".join(text_parts),
+            "salary": salary, "place": place}
+
 def _sevenhands_parse(page, base_url):
     out = _sevenhands_jsonld(page, base_url)
     seen = {item["url"] for item in out}
     soup = BeautifulSoup(page, "html.parser")
     href_re = re.compile(r"/(?:krasnodar/)?poisk-raboty/nyanya/\d+(?:/|$)", re.I)
-    for anchor in soup.find_all("a", href=True):
+    for anchor in list(soup.find_all("a", href=True)):
         url = urljoin(base_url, anchor["href"].split("#")[0])
         if url in seen or url.rstrip("/") == base_url.rstrip("/"): continue
         if not href_re.search(urlparse(url).path): continue
@@ -1248,7 +1306,13 @@ def _sevenhands_parse(page, base_url):
         title = re.sub(r"^\s*Вакансия:\s*", "", title, flags=re.I)
         if len(title) < 3 or title.lower() == "подробнее": continue
         summary = card.select_one(".js-crop-text, .v21-user-card__personal--desc")
-        text = summary.get_text(" ", strip=True) if summary else card.get_text(" ", strip=True)
+        if summary:
+            summary_copy = BeautifulSoup(str(summary), "html.parser")
+            for link in summary_copy.select("a"):
+                link.decompose()
+            text = summary_copy.get_text(" ", strip=True)
+        else:
+            text = card.get_text(" ", strip=True)
         if len(text) < 20: text = title
         if len(text) > 2000: text = anchor.parent.get_text(" ", strip=True)
         ident_match = re.search(r"/(\d{4,})(?:/|$)", urlparse(url).path)
@@ -1266,7 +1330,7 @@ def _sevenhands_parse(page, base_url):
             salary = salary_match.group(0) if salary_match else ""
         time_el = card.select_one("time[datetime]")
         ts = _ts(time_el.get("datetime")) if time_el else 0
-        out.append(_item("sevenhands", ident, title, url, text=text[:600],
+        out.append(_item("sevenhands", ident, title, url, text=text[:1600],
                          salary=salary, place="Краснодар", ts=ts))
         seen.add(url)
     return out
@@ -1288,6 +1352,25 @@ def sevenhands(cfg, state):
         got = _sevenhands_parse(r.text, r.url or url)
         print(f"[sevenhands] {url}: {len(got)} вакансий")
         out += got
+
+    detail_limit = max(0, int(c.get("detail_limit", 10)))
+    seen = state.get("seen") or {}
+    fresh_urls = [item["url"] for item in out if f'sevenhands:{item["id"]}' not in seen]
+    detail_urls = list(dict.fromkeys(fresh_urls))[:detail_limit]
+    detail_specs = [(url, "GET", url, {}) for url in detail_urls]
+    details = _board_fetch(detail_specs, c, state, "sevenhands")
+    detail_ok = 0
+    for item in out:
+        r = details.get(item["url"])
+        if r is None: continue
+        detail = _sevenhands_detail(r.text)
+        if detail["title"]: item["title"] = detail["title"][:200]
+        if detail["text"]: item["text"] = detail["text"][:1600]
+        if detail["salary"]: item["salary"] = detail["salary"][:120]
+        if detail["place"]: item["place"] = detail["place"][:120]
+        detail_ok += 1
+    if detail_urls:
+        print(f"[sevenhands] подробных карточек: {detail_ok}/{len(detail_urls)}")
     return out
 
 # ── hh.ru: HTML-выдача (API без токена закрыт с апреля 2026) ──────────

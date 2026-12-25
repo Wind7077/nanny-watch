@@ -74,7 +74,8 @@ def card(i):
     when = datetime.fromtimestamp(i["ts"], TZ).strftime("%d.%m %H:%M") if i["ts"] else ""
     if when: L.append("🕒 " + when)
     if i["text"] and norm(i["text"]) != norm(i["title"]):
-        L.append("<blockquote>" + html.escape(i["text"][:400]) + "</blockquote>")
+        text_limit = 1200 if i["source"] == "sevenhands" else 400
+        L.append("<blockquote>" + html.escape(i["text"][:text_limit]) + "</blockquote>")
     return "\n".join(L)
 
 def tg_send(text, url=None):

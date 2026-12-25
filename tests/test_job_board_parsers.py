@@ -3,7 +3,9 @@ import unittest
 from unittest.mock import patch
 
 import sources
-from sources import _job_board_html, _rabota_item, _sevenhands_parse, _zarplata_item
+from sources import (
+    _job_board_html, _rabota_item, _sevenhands_detail, _sevenhands_parse, _zarplata_item,
+)
 
 
 class FakeResponse:
@@ -208,6 +210,73 @@ class JobBoardParserTests(unittest.TestCase):
         self.assertEqual(items[0]["salary"], "80 000–100 000 ₽")
         self.assertIn("Работа с ребенком", items[0]["text"])
 
+    def test_sevenhands_listing_uses_actual_card_container_not_title_heading(self):
+        page = """
+        <div class="page-block--rel js-catalog-item" data-worksheet="127302">
+          <div class="v21-user-card user-card profile-card">
+            <div class="profile-card__text">
+              <h2 class="v21-user-card__name">
+                <a href="https://7hands.com/krasnodar/poisk-raboty/nyanya/127302">
+                  <span>Вакансия: Няня для мальчика 8 лет</span>
+                </a>
+              </h2>
+              <div class="v21-user-card__stats-entry">
+                <div class="v21-user-card__caption">Оплата:</div>
+                <div class="profile-personal__data"><strong>по договоренности</strong></div>
+              </div>
+              <div class="v21-user-card__personal--desc">
+                <span class="js-crop-text">Нужна няня на длительный срок для ребенка.
+                Помощь с уроками. Спокойный уравновешенный характер.</span>
+                <a href="https://7hands.com/krasnodar/poisk-raboty/nyanya/127302">подробнее</a>
+              </div>
+            </div>
+          </div>
+        </div>
+        """
+        items = _sevenhands_parse(page, "https://7hands.com/krasnodar/poisk-raboty/nyanya")
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Няня для мальчика 8 лет")
+        self.assertEqual(items[0]["salary"], "по договоренности")
+        self.assertIn("Нужна няня на длительный срок", items[0]["text"])
+        self.assertNotIn("подробнее", items[0]["text"])
+
+    def test_sevenhands_detail_includes_description_schedule_and_requirements(self):
+        page = """
+        <h1>Няня для девочки 2-х лет</h1>
+        <div class="v21-user-card__info-item"><span>Краснодар</span></div>
+        <div class="v21-user-card__stats-entry">
+          <div class="v21-user-card__caption">Оплата:</div>
+          <div class="profile-personal__data"><strong>450 руб/час</strong></div>
+        </div>
+        <div class="v21-profile-personal" id="about_vacancy">
+          <div class="v21-profile-personal__entry">
+            <div class="v21-profile-personal__caption">Подробнее</div>
+            <div class="v21-profile-personal__text">Ищем добрую и надёжную няню.
+            График: 2/2 с 09:00 до 21:00. Готовить не нужно.</div>
+          </div>
+          <div class="v21-profile-personal__entry">
+            <div class="v21-profile-personal__caption">Удобный вариант работы</div>
+            <div class="profile-personal__data"><span>без проживания</span></div>
+          </div>
+        </div>
+        <div class="v21-profile-personal" id="trebovaniya">
+          <div class="v21-profile-personal__entry">
+            <div class="v21-profile-personal__caption">Обязанности</div>
+            <div class="profile-personal__data"><span>сопровождение детей</span>
+            <span>купание детей</span></div>
+          </div>
+        </div>
+        """
+        detail = _sevenhands_detail(page)
+
+        self.assertEqual(detail["title"], "Няня для девочки 2-х лет")
+        self.assertEqual(detail["salary"], "450 руб/час")
+        self.assertEqual(detail["place"], "Краснодар")
+        self.assertIn("График: 2/2", detail["text"])
+        self.assertIn("Удобный вариант работы: без проживания", detail["text"])
+        self.assertIn("Обязанности: сопровождение детей купание детей", detail["text"])
+
     @patch("sources.requests.request")
     def test_sevenhands_fetches_configured_search_page(self, request):
         request.return_value = FakeResponse("""
@@ -216,6 +285,7 @@ class JobBoardParserTests(unittest.TestCase):
           <p>Краснодар · Семья ищет няню</p>
         </div>
         """)
+        request.return_value.url = "https://7hands.com/krasnodar/poisk-raboty/nyanya"
         items = sources.sevenhands({"sources": {"sevenhands": {
             "enabled": True, "min_gap_min": 30,
             "urls": ["https://7hands.com/krasnodar/poisk-raboty/nyanya"],
@@ -224,7 +294,7 @@ class JobBoardParserTests(unittest.TestCase):
 
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["id"], "45678")
-        self.assertEqual(request.call_args.args[1],
+        self.assertEqual(request.call_args_list[0].args[1],
                          "https://7hands.com/krasnodar/poisk-raboty/nyanya")
 
 
