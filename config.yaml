@@ -85,9 +85,51 @@ sources:
     pages: 2
     vless_enabled: true
     vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
-    vless_tries: 3
+    vless_tries: 5
     queries:
       - "няня OR гувернантка OR бебиситтер"
+
+  superjob:
+    enabled: true
+    min_gap_min: 30
+    queries: ["няня", "гувернантка", "гувернер", "бебиситтер"]
+    pages: 1
+    allow_geo: ["краснодар"]
+    vless_enabled: true
+    vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+    vless_tries: 5
+
+  rabota:
+    enabled: true
+    min_gap_min: 30
+    cities: ["Краснодар"]
+    queries: ["няня", "гувернантка", "гувернер", "бебиситтер"]
+    pages: 1
+    page_size: 20
+    vless_enabled: true
+    vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+    vless_tries: 5
+
+  zarplata:
+    enabled: true
+    min_gap_min: 30
+    area_ids: [53]
+    queries: ["няня", "гувернантка", "гувернер", "бебиситтер"]
+    pages: 1
+    page_size: 20
+    vless_enabled: true
+    vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+    vless_tries: 5
+
+  joblab:
+    enabled: true
+    min_gap_min: 30
+    queries: ["няня", "гувернантка", "гувернер", "бебиситтер"]
+    pages: 1
+    allow_geo: ["краснодар"]
+    vless_enabled: true
+    vless_source: "https://raw.githubusercontent.com/Wind7077/tg-poxies-scan/refs/heads/main/proxy.txt"
+    vless_tries: 3
 
   tg:
     enabled: false

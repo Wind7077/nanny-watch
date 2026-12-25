@@ -839,6 +839,315 @@ def inbox(cfg, state):
                   d.get("salary", ""), d.get("company", ""), d.get("place", ""), d.get("ts", 0))
             for d in data]
 
+# ── Дополнительные доски вакансий ──────────────────────────────────────
+def _board_fetch(specs, c, state, source):
+    responses, pending = {}, []
+
+    def fetch(spec, proxies=None):
+        key, method, url, kwargs = spec
+        try:
+            r = requests.request(method, url, headers=BROWSER, timeout=18,
+                                 proxies=proxies, **kwargs)
+        except requests.RequestException as e:
+            print(f"[{source}] {key}: {type(e).__name__}")
+            return None
+        if r.status_code != 200:
+            print(f"[{source}] {key}: HTTP {r.status_code}")
+            return None
+        body = r.text.lower() if method == "GET" else ""
+        if any(marker in body for marker in
+               ("captcha", "antibot", "access denied", "доступ ограничен", "проверка браузера")):
+            print(f"[{source}] {key}: похоже на страницу проверки")
+            return None
+        host = urlparse(url).hostname or ""
+        if method == "POST" or "/api-web/" in url or host.startswith("api."):
+            try: r.json()
+            except ValueError:
+                print(f"[{source}] {key}: ожидался JSON-ответ")
+                return None
+        return r
+
+    for spec in specs:
+        r = fetch(spec)
+        if r is None: pending.append(spec)
+        else: responses[spec[0]] = r
+
+    if pending and c.get("vless_enabled"):
+        nodes = _vless_nodes(c.get("vless_source", ""))
+        if nodes and _xray_ready():
+            remembered = state.get(f"{source}_node")
+            if remembered:
+                nodes.sort(key=lambda n: 0 if n["key"] == remembered else 1)
+            px = "socks5h://127.0.0.1:10808"
+            proxies = {"http": px, "https": px}
+            for node in nodes[:max(1, int(c.get("vless_tries", 3)))]:
+                proc, log = None, tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+                try:
+                    with open("xr/c.json", "w") as f:
+                        json.dump(node["conf"], f)
+                    proc = subprocess.Popen(["xr/xray", "run", "-c", "xr/c.json"],
+                                            stdout=log, stderr=subprocess.STDOUT, text=True)
+                    if not _wait_port(10808, proc, log):
+                        continue
+                    first, *rest = pending
+                    r = fetch(first, proxies)
+                    if r is None: continue
+                    responses[first[0]] = r
+                    state[f"{source}_node"] = node["key"]
+                    still_pending = []
+                    for spec in rest:
+                        r = fetch(spec, proxies)
+                        if r is None: still_pending.append(spec)
+                        else: responses[spec[0]] = r
+                    pending = still_pending
+                except Exception as e:
+                    print(f"[{source}] Xray {node['key']}: {type(e).__name__}")
+                finally:
+                    try:
+                        if proc:
+                            proc.terminate()
+                            try: proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                    finally:
+                        log.close()
+                if not pending: break
+
+    if pending:
+        print(f"[{source}] не получено страниц: {len(pending)}/{len(specs)}")
+    return responses
+
+def _board_norm(text):
+    return " ".join((text or "").lower().replace("ё", "е").split())
+
+def _page_cards(soup, selectors, href_re):
+    cards = []
+    for selector in selectors:
+        cards = soup.select(selector)
+        if cards: break
+    if cards: return cards
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        if not href_re.search(a["href"]): continue
+        node = a
+        for _ in range(5):
+            if node.parent is None or node.parent.name in ("body", "html"): break
+            node = node.parent
+            text = node.get_text(" ", strip=True)
+            if len(text) >= 40:
+                break
+        if id(node) not in seen:
+            cards.append(node)
+            seen.add(id(node))
+    return cards
+
+def _job_board_html(page, source, base_url, href_re, selectors, allowed_places=()):
+    soup = BeautifulSoup(page, "html.parser")
+    out, seen = [], set()
+    for card in _page_cards(soup, selectors, href_re):
+        container = card.parent if card.name == "p" and "prof" in card.get("class", []) else card
+        a = next((x for x in container.find_all("a", href=True) if href_re.search(x["href"])), None)
+        if not a: continue
+        url = urljoin(base_url, a["href"].split("?")[0])
+        if url in seen: continue
+        seen.add(url)
+        title = a.get_text(" ", strip=True)
+        if len(title) < 3: continue
+        text = container.get_text(" ", strip=True)
+        place = next((city for city in allowed_places
+                      if _board_norm(city) in _board_norm(text)), "")
+        if allowed_places and not place: continue
+        salary_match = re.search(r"(?:от|до)?\s*\d[\d\s]*(?:₽|руб\.?)(?:\s*[-–—]\s*\d[\d\s]*(?:₽|руб\.?))?", text, re.I)
+        ident = re.search(r"/(?:vacancy|vakansii?)/(\d+)", url, re.I)
+        item_id = ident.group(1) if ident else hashlib.sha1(url.encode()).hexdigest()[:16]
+        time_el = container.select_one("time[datetime]")
+        ts = _ts(time_el.get("datetime")) if time_el else 0
+        out.append(_item(source, item_id, title, url, text=text[:600],
+                         salary=salary_match.group(0) if salary_match else "",
+                         place=place, ts=ts))
+    return out
+
+def superjob(cfg, state):
+    c = cfg["sources"].get("superjob") or {}
+    if not c.get("enabled"): return []
+    now, key = int(time.time()), "superjob_try_ts"
+    gap = int(c.get("min_gap_min", 60)) * 60
+    if now - int(state.get(key, 0)) < gap: return []
+    state[key] = now
+    queries = c.get("queries") or ["няня", "гувернантка", "гувернер"]
+    pages = max(1, int(c.get("pages", 1)))
+    base = c.get("url", "https://www.superjob.ru/vacancy/search/")
+    geo_ids = c.get("geo_ids") or []
+    allowed = c.get("allow_geo") or []
+    specs = []
+    for q in queries:
+        for page in range(pages):
+            params = {"keywords": q, "page": page + 1}
+            if geo_ids:
+                params["geo[c][0]"] = geo_ids[0]
+            specs.append((f"{q} page {page + 1}", "GET", base, {"params": params}))
+    pages_by_key = _board_fetch(specs, c, state, "superjob")
+    out = []
+    for spec in specs:
+        r = pages_by_key.get(spec[0])
+        if r is None: continue
+        got = _job_board_html(r.text, "superjob", r.url,
+                              re.compile(r"/(?:vacancy|vakansii?)/", re.I),
+                              ("[data-test='vacancy-item']", ".f-test-search-result-item"),
+                              allowed)
+        print(f"[superjob] {spec[0]}: {len(got)} карточек")
+        out += got
+    return out
+
+def _rabota_item(row):
+    ident, title = str(row.get("id") or ""), (row.get("title") or "").strip()
+    if not ident or not title: return None
+    salary = row.get("salary") or {}
+    places = row.get("places") or []
+    place_names = []
+    for p in places:
+        if not isinstance(p, dict): continue
+        region = p.get("region") or {}
+        place_names.append(p.get("name") or (region.get("name", "") if isinstance(region, dict) else ""))
+    place = ", ".join(dict.fromkeys(x for x in place_names if x))
+    description = BeautifulSoup(row.get("description") or "", "html.parser").get_text(" ", strip=True)
+    company = (row.get("company") or {}).get("name", "")
+    url = f"https://www.rabota.ru/vacancy/{ident}/"
+    return _item("rabota", ident, title, url, description,
+                 _salary(salary), company, place, _ts(row.get("modified_date") or row.get("published_at")))
+
+def rabota(cfg, state):
+    c = cfg["sources"].get("rabota") or {}
+    if not c.get("enabled"): return []
+    now, key = int(time.time()), "rabota_try_ts"
+    gap = int(c.get("min_gap_min", 60)) * 60
+    if now - int(state.get(key, 0)) < gap: return []
+    state[key] = now
+
+    area_url = "https://www.rabota.ru/api-web/v4/regions/suggest.json"
+    search_url = "https://api.rabota.ru/v5/vacancies/search.json"
+    cities = c.get("cities") or ["Краснодар"]
+    queries = c.get("queries") or ["няня", "гувернантка", "гувернер"]
+    pages = max(1, int(c.get("pages", 1)))
+    size = max(1, int(c.get("page_size", 20)))
+    specs = []
+    for city in cities:
+        specs.append((f"area {city}", "POST", area_url,
+                      {"json": {"request": {"filter": {"query": city}}}}))
+    results = _board_fetch(specs, c, state, "rabota")
+    areas = {}
+    for city in cities:
+        r = results.get(f"area {city}")
+        try:
+            regs = (r.json().get("response") or {}).get("regions") or [] if r else []
+            match = next((x for x in regs
+                          if _board_norm(x.get("name")) == _board_norm(city)), None)
+            if match and match.get("id") is not None: areas[city] = match["id"]
+            else: print(f"[rabota] не найден регион: {city}")
+        except (ValueError, AttributeError, TypeError) as e:
+            print(f"[rabota] регион {city}: {type(e).__name__}")
+    specs = []
+    for city, area_id in areas.items():
+        for q in queries:
+            for page in range(pages):
+                body = {"request": {"query": q, "limit": size, "offset": page * size,
+                        "sort": {"field": "date", "direction": "desc"},
+                        "location": {"region_id": area_id}}}
+                specs.append((f"{city} {q} page {page + 1}", "POST", search_url, {"json": body}))
+    results = _board_fetch(specs, c, state, "rabota")
+    out = []
+    for spec in specs:
+        r = results.get(spec[0])
+        if r is None: continue
+        try:
+            rows = ((r.json().get("response") or {}).get("vacancies") or [])
+        except (ValueError, AttributeError, TypeError):
+            print(f"[rabota] {spec[0]}: не удалось разобрать JSON")
+            continue
+        got = [item for row in rows if (item := _rabota_item(row))]
+        print(f"[rabota] {spec[0]}: {len(got)} карточек")
+        out += got
+    return out
+
+def _zarplata_item(row):
+    ident, title = str(row.get("id") or ""), (row.get("name") or row.get("title") or "").strip()
+    if not ident or not title: return None
+    salary = row.get("salary") or {}
+    address = row.get("address") or {}
+    place = address.get("raw", "") if isinstance(address, dict) else str(address)
+    company = (row.get("employer") or {}).get("name", "")
+    url = row.get("alternate_url") or f"https://www.zarplata.ru/vacancy/card/id{ident}"
+    snippet = row.get("snippet") or {}
+    text = " ".join(x for x in (snippet.get("requirement"), snippet.get("responsibility"),
+                                 row.get("description")) if isinstance(x, str))
+    return _item("zarplata", ident, title, url, text, _salary(salary), company, place,
+                 _ts(row.get("published_at") or row.get("created_at")))
+
+def zarplata(cfg, state):
+    c = cfg["sources"].get("zarplata") or {}
+    if not c.get("enabled"): return []
+    now, key = int(time.time()), "zarplata_try_ts"
+    gap = int(c.get("min_gap_min", 60)) * 60
+    if now - int(state.get(key, 0)) < gap: return []
+    state[key] = now
+    base = c.get("url", "https://api.zarplata.ru/vacancies")
+    queries = c.get("queries") or ["няня", "гувернантка", "гувернер"]
+    areas = c.get("area_ids") or [53, 1]
+    pages = max(1, int(c.get("pages", 1)))
+    size = max(1, int(c.get("page_size", 20)))
+    specs = []
+    for area in areas:
+        for q in queries:
+            for page in range(pages):
+                specs.append((f"area {area} {q} page {page + 1}", "GET", base,
+                              {"params": {"text": q, "area": area, "page": page,
+                                          "per_page": size}}))
+    results = _board_fetch(specs, c, state, "zarplata")
+    out = []
+    for spec in specs:
+        r = results.get(spec[0])
+        if r is None: continue
+        try: rows = r.json().get("items") or []
+        except (ValueError, AttributeError, TypeError):
+            print(f"[zarplata] {spec[0]}: не удалось разобрать JSON")
+            continue
+        got = [item for row in rows if (item := _zarplata_item(row))]
+        print(f"[zarplata] {spec[0]}: {len(got)} карточек")
+        out += got
+    return out
+
+def joblab(cfg, state):
+    c = cfg["sources"].get("joblab") or {}
+    if not c.get("enabled"): return []
+    now, key = int(time.time()), "joblab_try_ts"
+    gap = int(c.get("min_gap_min", 60)) * 60
+    if now - int(state.get(key, 0)) < gap: return []
+    state[key] = now
+    base = c.get("url", "https://joblab.ru/search.php")
+    queries = c.get("queries") or ["няня", "гувернантка", "гувернер"]
+    pages = max(1, int(c.get("pages", 1)))
+    region = c.get("region_id")
+    allowed = c.get("allow_geo") or []
+    specs = []
+    for q in queries:
+        for page in range(1, pages + 1):
+            params = {"r": "vac", "view": "short", "srtext": q,
+                      "maxThread": 90, "page": page, "submit": 1}
+            if region is not None: params["srregion"] = region
+            specs.append((f"{q} page {page}", "GET", base, {"params": params}))
+    results = _board_fetch(specs, c, state, "joblab")
+    out = []
+    for spec in specs:
+        r = results.get(spec[0])
+        if r is None: continue
+        got = _job_board_html(r.text, "joblab", r.url,
+                              re.compile(r"/(?:vacancy|vakansii?)/", re.I),
+                              ("p.prof",), allowed)
+        print(f"[joblab] {spec[0]}: {len(got)} карточек")
+        out += got
+    return out
+
 # ── hh.ru: HTML-выдача (API без токена закрыт с апреля 2026) ──────────
 HH_IMP = "chrome"
 HH_STATE_RE = re.compile(r'<template[^>]*id="HH-Lux-InitialState"[^>]*>(.*?)</template>', re.S)
