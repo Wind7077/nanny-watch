@@ -4,7 +4,8 @@ from unittest.mock import patch
 
 import sources
 from sources import (
-    _job_board_html, _rabota_item, _sevenhands_detail, _sevenhands_parse, _zarplata_item,
+    _avito_sweep, _job_board_html, _rabota_item, _sevenhands_detail, _sevenhands_parse,
+    _zarplata_item,
 )
 
 
@@ -21,6 +22,30 @@ class FakeResponse:
 
 
 class JobBoardParserTests(unittest.TestCase):
+    @patch("sources.time.sleep")
+    @patch("sources._avito_parse", return_value=[])
+    def test_avito_sweep_attempts_every_url_and_returns_only_failed_urls(self, parse, sleep):
+        urls = [
+            "https://www.avito.ru/krasnodar/vakansii?q=nanny",
+            "https://www.avito.ru/krasnodar/vakansii?q=governess",
+            "https://www.avito.ru/moskva/vakansii?q=nanny",
+            "https://www.avito.ru/moskva/vakansii?q=governess",
+        ]
+        attempted = []
+
+        def fetch(url):
+            attempted.append(url)
+            if url == urls[1]:
+                raise TimeoutError("temporary failure")
+            return FakeResponse("<html>listing</html>")
+
+        found, pending = _avito_sweep(urls, fetch, "test", len(urls))
+
+        self.assertEqual(attempted, urls)
+        self.assertEqual(found, [])
+        self.assertEqual(pending, [urls[1]])
+        self.assertEqual(parse.call_count, 3)
+
     def test_parses_superjob_listing_and_keeps_only_configured_cities(self):
         page = """
         <div data-test="vacancy-item">

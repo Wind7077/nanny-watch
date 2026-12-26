@@ -550,6 +550,35 @@ def _avito_parse(html, slug, city):
                          company=company, place=place, ts=int(v.get("time") or 0)))
     return out
 
+def _avito_sweep(urls, fetch, label, total_urls):
+    out, pending = [], []
+    for u in urls:
+        slug = u.split("avito.ru/")[-1].split("/")[0].split("?")[0]
+        city = CITIES.get(slug, slug)
+        try:
+            r = fetch(u)
+        except Exception as e:
+            print(f"[avito:{city}] {label}: {type(e).__name__}")
+            pending.append(u)
+            continue
+        if r.status_code != 200:
+            print(f"[avito:{city}] {label}: HTTP {r.status_code}")
+            pending.append(u)
+            continue
+        got = _avito_parse(r.text, slug, city)
+        if got is None:
+            print(f"[avito:{city}] {label}: 200, выдача не разобрана")
+            pending.append(u)
+            continue
+        print(f"[avito:{city}] {len(got)} объявлений ({label})")
+        out += got
+        time.sleep(1.5)
+
+    checked = total_urls - len(pending)
+    print(f"[avito:{label}] проверено ссылок: {checked}/{total_urls}; "
+          f"осталось повторить: {len(pending)}")
+    return out, pending
+
 # ── Авито: ВСЕ ссылки за один прогон через один рабочий туннель ─────────
 def avito(cfg, state):
     c = cfg["sources"].get("avito") or {}
@@ -570,49 +599,33 @@ def avito(cfg, state):
         return []
     state["avito_try_ts"] = now
 
-    def meta(u):
-        slug = u.split("avito.ru/")[-1].split("/")[0].split("?")[0]
-        return slug, CITIES.get(slug, slug)
+    found = {}
 
-    def sweep(sess, proxies, label):
-        out, ok = [], 0
-        for u in urls:
-            slug, city = meta(u)
-            try:
-                r = sess.get(u, timeout=25, proxies=proxies)
-            except Exception as e:
-                print(f"[avito:{city}] {label}: {type(e).__name__}")
-                continue
+    def merge(items):
+        for item in items:
+            found[f'{item["source"]}:{item["id"]}'] = item
 
-            if r.status_code != 200:
-                print(f"[avito:{city}] {label}: HTTP {r.status_code}")
-                continue
+    def sweep_with(sess, proxies, targets, label):
+        def fetch(url):
+            return sess.get(url, timeout=25, proxies=proxies)
+        got, remaining = _avito_sweep(targets, fetch, label, len(urls))
+        merge(got)
+        return remaining
 
-            got = _avito_parse(r.text, slug, city)
-            if got is None:
-                print(f"[avito:{city}] {label}: 200, выдача не разобрана")
-                continue
-
-            print(f"[avito:{city}] {len(got)} объявлений ({label})")
-            out += got
-            ok += 1
-            time.sleep(1.5)
-
-        print(f"[avito:{label}] обработано ссылок: {ok}/{len(urls)}")
-        return out, ok
-
-    def done(out, ok, how):
+    def done(how):
         state["avito_ok_ts"] = now
         state["avito_fail"] = 0
-        print(f"[avito] итого {len(out)} объявлений, ссылок отработало {ok}/{len(urls)} ({how})")
-        return out
+        print(f"[avito] итого {len(found)} объявлений, проверены все ссылки ({how})")
+        return list(found.values())
+
+    pending = list(urls)
 
     paid = os.environ.get("AVITO_PROXY")
     if paid:
         try:
             s = cq.Session(impersonate=AVITO_IMP)
-            out, ok = sweep(s, {"http": paid, "https": paid}, "платный прокси")
-            if ok: return done(out, ok, "платный прокси")
+            pending = sweep_with(s, {"http": paid, "https": paid}, pending, "платный прокси")
+            if not pending: return done("платный прокси")
         except Exception as e:
             print("[avito] платный прокси:", type(e).__name__)
 
@@ -620,25 +633,34 @@ def avito(cfg, state):
         s = cq.Session(impersonate=AVITO_IMP)
         cookies = os.environ.get("AVITO_COOKIES")
         if cookies: s.headers.update({"Cookie": cookies})
-        out, ok = sweep(s, None, "напрямую")
-        if ok: return done(out, ok, "напрямую")
+        pending = sweep_with(s, None, pending, "напрямую")
+        if not pending: return done("напрямую")
     except Exception as e:
         print("[avito] напрямую:", type(e).__name__)
 
     if not c.get("vless_enabled"):
         print("[avito] vless выключен, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-        return []
+        if found:
+            print(f"[avito] частичный результат: {len(found)} объявлений; "
+                  f"не проверено ссылок: {len(pending)}/{len(urls)}")
+        return list(found.values())
 
     nodes = _vless_nodes(c.get("vless_source", ""))
     if not nodes:
         print("[avito] vless-узлы не получены, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-        return []
+        if found:
+            print(f"[avito] частичный результат: {len(found)} объявлений; "
+                  f"не проверено ссылок: {len(pending)}/{len(urls)}")
+        return list(found.values())
     if not _xray_ready():
         print("[avito] xray недоступен, завершаю")
         state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-        return []
+        if found:
+            print(f"[avito] частичный результат: {len(found)} объявлений; "
+                  f"не проверено ссылок: {len(pending)}/{len(urls)}")
+        return list(found.values())
 
     remembered = state.get("avito_node")
     if remembered:
@@ -669,10 +691,12 @@ def avito(cfg, state):
                 print(f"[vless] {node['key']} не отвечает ({type(e).__name__}) — пропускаю")
                 continue
             s = cq.Session(impersonate=AVITO_IMP)
-            out, ok = sweep(s, proxies, f"туннель {node['key']}")
-            if ok:
+            before = len(pending)
+            pending = sweep_with(s, proxies, pending, f"туннель {node['key']}")
+            if len(pending) < before:
                 state["avito_node"] = node["key"]
-                return done(out, ok, f"туннель {node['key']} exit {exit_ip}")
+            if not pending:
+                return done(f"туннель {node['key']} exit {exit_ip}")
         except Exception as e:
             print(f"[vless] {node['key']}: {type(e).__name__}")
         finally:
@@ -688,8 +712,11 @@ def avito(cfg, state):
         time.sleep(0.5)
 
     state["avito_fail"] = int(state.get("avito_fail", 0)) + 1
-    print("[avito] ни одна ссылка не отработала, повторим на следующем интервале")
-    return []
+    if pending:
+        print(f"[avito] не удалось проверить все ссылки: "
+              f"{len(urls) - len(pending)}/{len(urls)} проверено; "
+              f"{len(pending)} повторим при следующем запуске")
+    return list(found.values())
 
 # ── Telegram-чаты через Telethon ────────────────────────────────────────
 async def _tg_run(cfg, state):
