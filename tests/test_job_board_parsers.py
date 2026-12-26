@@ -22,6 +22,12 @@ class FakeResponse:
 
 
 class JobBoardParserTests(unittest.TestCase):
+    def test_browser_user_agent_uses_common_chrome_signature(self):
+        self.assertRegex(
+            sources.BROWSER["User-Agent"],
+            r"Windows NT 10\.0; Win64; x64.*Chrome/\d+\.0\.0\.0 Safari/537\.36",
+        )
+
     @patch("sources.time.sleep")
     @patch("sources._avito_parse", return_value=[])
     def test_avito_sweep_attempts_every_url_and_returns_only_failed_urls(self, parse, sleep):
