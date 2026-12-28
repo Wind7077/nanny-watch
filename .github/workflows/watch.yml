@@ -17,7 +17,7 @@ on:
         required: false
         default: "0"
   schedule:
-    - cron: "37 */3 * * *"
+    - cron: "17 * * * *"
 
 concurrency: {group: nanny-watch, cancel-in-progress: false}
 permissions: {contents: write}
