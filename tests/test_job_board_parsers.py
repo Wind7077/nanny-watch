@@ -28,6 +28,33 @@ class JobBoardParserTests(unittest.TestCase):
             r"Windows NT 10\.0; Win64; x64.*Chrome/\d+\.0\.0\.0 Safari/537\.36",
         )
 
+    @patch("sources.requests.get")
+    def test_vless_ru_only_keeps_only_explicit_russian_nodes(self, get):
+        get.return_value = FakeResponse("\n".join([
+            "vless://id@edge.example:443?type=tcp&security=reality&sni=proxy.example.ru&pbk=x#node",
+            "vless://id@edge.example:443?type=tcp&security=reality&pbk=x#Russia-Moscow",
+            "vless://id@edge.example:443?type=tcp&security=reality&pbk=x#RU-Moscow",
+            "vless://id@edge.example:443?type=tcp&security=reality&pbk=x#bypass",
+            "vless://id@edge.example:443?type=tcp&security=reality&pbk=x#Belarus",
+        ]))
+
+        nodes = sources._vless_nodes("https://example.test/nodes", ru_only=True)
+
+        self.assertEqual(len(nodes), 3)
+        self.assertEqual({node["label"] for node in nodes},
+                         {"node", "Russia-Moscow", "RU-Moscow"})
+
+    @patch("sources._vless_nodes", return_value=[])
+    @patch("sources.requests.request")
+    def test_job_board_vless_fallback_requests_ru_only_nodes(self, request, nodes):
+        request.return_value = FakeResponse()
+        request.return_value.status_code = 403
+        spec = ("няня page 1", "GET", "https://www.superjob.ru/search", {})
+
+        sources._board_fetch([spec], {"vless_enabled": True}, {}, "superjob")
+
+        nodes.assert_called_once_with("", ru_only=True)
+
     @patch("sources.time.sleep")
     @patch("sources._avito_parse", return_value=[])
     def test_avito_sweep_attempts_every_url_and_returns_only_failed_urls(self, parse, sleep):

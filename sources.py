@@ -458,7 +458,7 @@ def _unbracket(line):
         return head + "@" + ip + ":" + rest
     return line
 
-def _vless_nodes(src):
+def _vless_nodes(src, ru_only=False):
     if not src: return []
     try:
         r = requests.get(src, timeout=30)
@@ -470,7 +470,7 @@ def _vless_nodes(src):
         print("[vless] список недоступен:", type(e).__name__)
         return []
 
-    pref, rest, bad, total = [], [], 0, 0
+    pref, rest, bad, total, ru_count = [], [], 0, 0, 0
     CAP = 1500
     for line in txt.splitlines():
         line = line.strip()
@@ -509,6 +509,17 @@ def _vless_nodes(src):
                         "streamSettings": stream}]}
             node = {"key": str(host) + ":" + str(port), "label": label[:36], "conf": conf}
             low = label.lower()
+            ru_domain = any(
+                value.lower().rstrip(".").endswith((".ru", ".рф"))
+                for value in (host, q.get("sni", ""), q.get("host", ""))
+            )
+            ru_label = (
+                "росси" in low or "russia" in low or "🇷🇺" in label
+                or re.search(r"(^|[\W_])ru($|[\W_])", low) is not None
+            )
+            ru_hint = ru_domain or ru_label
+            if ru_hint: ru_count += 1
+            if ru_only and not ru_hint: continue
             hint = (".ru" in (q.get("sni", "") + q.get("host", ""))) or ("обход" in low) \
                    or ("россия" in low) or ("бел" in low)
             if hint and len(pref) < CAP: pref.append(node)
@@ -517,7 +528,9 @@ def _vless_nodes(src):
             bad += 1
             continue
     nodes = pref + rest
-    print(f"[vless] vless-строк {total}, кривых {bad}, пригодных {len(nodes)} (приоритетных {len(pref)})")
+    suffix = f", явных RU {ru_count}" if ru_only else ""
+    print(f"[vless] vless-строк {total}, кривых {bad}, пригодных {len(nodes)} "
+          f"(приоритетных {len(pref)}{suffix})")
     return nodes
 
 # ── Парсер HTML Авито ───────────────────────────────────────────────────
@@ -920,7 +933,7 @@ def _board_fetch(specs, c, state, source):
         pending = still_pending
 
     if pending and c.get("vless_enabled"):
-        nodes = _vless_nodes(c.get("vless_source", ""))
+        nodes = _vless_nodes(c.get("vless_source", ""), ru_only=True)
         if nodes and _xray_ready():
             remembered = state.get(f"{source}_node")
             if remembered:
