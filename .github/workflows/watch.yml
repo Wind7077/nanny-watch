@@ -9,7 +9,7 @@ on:
         required: false
         default: "manual"
       only_source:
-        description: "pomogatel|nashanyanya|washanyanya|avito|superjob|rabota|zarplata|joblab|sevenhands|hh|tg|vk|mail|web|inbox"
+        description: "pomogatel|nashanyanya|washanyanya|avito|sevenhands|hh|tg|vk|web|inbox"
         required: false
         default: ""
       debug_cards:
@@ -37,8 +37,6 @@ jobs:
           DEBUG_CARDS:  ${{ inputs.debug_cards }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID:   ${{ secrets.TG_CHAT_ID }}
-          IMAP_USER:    ${{ secrets.IMAP_USER }}
-          IMAP_PASS:    ${{ secrets.IMAP_PASS }}
           TG_API_ID:    ${{ secrets.TG_API_ID }}
           TG_API_HASH:  ${{ secrets.TG_API_HASH }}
           TG_SESSION:   ${{ secrets.TG_SESSION }}
